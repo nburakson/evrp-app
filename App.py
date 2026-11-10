@@ -27,6 +27,7 @@ from utils.data_builder import (
 from utils.visualize_routes_osrm import visualize_routes_osrm
 from utils.osrm_client import OSRMClient
 from utils.ui_components import apply_custom_css, render_header, info_card, success_card, warning_card
+from utils.map_tiles import get_carto_tile_config
 import os
 import streamlit as st
 import pandas as pd
@@ -218,6 +219,12 @@ EUROPE_DISTRICTS = {
 ALLOWED_CITY = "istanbul"
 GAS_LITERS_PER_100KM = 12.0
 GAS_TANK_LITERS = 80.0
+
+# Default cost & emission assumptions for EV vs Gasoline comparison (Tab 10)
+DEFAULT_ELECTRICITY_PRICE_TL_PER_KWH = 3.5
+DEFAULT_GASOLINE_PRICE_TL_PER_LITER = 45.0
+DEFAULT_CO2_KG_PER_KWH_GRID = 0.4
+DEFAULT_CO2_KG_PER_LITER_GASOLINE = 2.31
 
 
 def normalize_tr(s: str) -> str:
@@ -527,6 +534,137 @@ def summarize_gasoline_routes(routes, data):
     return summary
 
 
+# =========================================================
+# ELECTRIC (EV) ROUTE METRICS — used by the EV vs Gasoline
+# comparison tab (Tab 10)
+# =========================================================
+def extract_routes_from_ortools_result(result, num_vehicles, depot=0):
+    """Convert an OR-Tools (Tabu) result dict into a list of customer routes."""
+    if not result or result.get("solution") is None:
+        return None
+    routing = result["routing"]
+    manager = result["manager"]
+    solution = result["solution"]
+    routes = []
+    for v in range(num_vehicles):
+        idx = routing.Start(v)
+        route = []
+        while not routing.IsEnd(idx):
+            node = manager.IndexToNode(idx)
+            if node != depot:
+                route.append(node)
+            idx = solution.Value(routing.NextVar(idx))
+        routes.append(route)
+    return routes
+
+
+def electric_route_metrics(route, D, T, loads, service, depot=0):
+    total_km = 0.0
+    total_time = 0.0
+    total_load = 0.0
+    total_energy = 0.0
+    prev = depot
+
+    for node in route:
+        if node < 0 or node >= len(loads):
+            continue
+        d_km = float(D[prev, node])
+        from_node_desi = float(loads[prev]) if prev != depot else 0.0
+        total_km += d_km
+        total_time += float(T[prev, node]) + float(service[node])
+        total_energy += 0.436 * d_km + 0.002 * from_node_desi
+        total_load += float(loads[node])
+        prev = node
+
+    d_km = float(D[prev, depot])
+    from_node_desi = float(loads[prev]) if prev != depot else 0.0
+    total_km += d_km
+    total_time += float(T[prev, depot])
+    total_energy += 0.436 * d_km + 0.002 * from_node_desi
+
+    return {
+        "distance_km": total_km,
+        "time_min": total_time,
+        "load_desi": total_load,
+        "energy_kwh": total_energy,
+    }
+
+
+def summarize_electric_routes(routes, data, battery_capacity=100.0):
+    D = np.array(data["distance_km"], dtype=float)
+    T = np.array(data["time_min"], dtype=float)
+    loads = np.array(data["demand_desi"], dtype=float)
+    service = np.array(data.get("service_min", np.zeros(len(loads))), dtype=float)
+    depot = int(data.get("depot", 0))
+
+    vehicle_rows = []
+    for vehicle_idx, route in enumerate(routes, start=1):
+        if not route:
+            continue
+        metrics = electric_route_metrics(route, D, T, loads, service, depot=depot)
+        battery_pct = (
+            metrics["energy_kwh"] / battery_capacity * 100.0 if battery_capacity > 0 else 0.0
+        )
+        vehicle_rows.append(
+            {
+                "Araç": f"Araç {vehicle_idx}",
+                "Müşteri": len(route),
+                "Mesafe (km)": round(metrics["distance_km"], 2),
+                "Süre (dk)": round(metrics["time_min"], 1),
+                "Yük (desi)": round(metrics["load_desi"], 0),
+                "Enerji (kWh)": round(metrics["energy_kwh"], 3),
+                "Batarya Kullanımı (%)": round(battery_pct, 1),
+            }
+        )
+
+    summary = {
+        "used_vehicles": len(vehicle_rows),
+        "total_km": round(sum(row["Mesafe (km)"] for row in vehicle_rows), 2),
+        "total_time": round(sum(row["Süre (dk)"] for row in vehicle_rows), 1),
+        "total_load": round(sum(row["Yük (desi)"] for row in vehicle_rows), 0),
+        "total_energy_kwh": round(sum(row["Enerji (kWh)"] for row in vehicle_rows), 3),
+        "vehicle_rows": vehicle_rows,
+    }
+    return summary
+
+
+def _pick_best_summary(summaries: dict, metric_key: str):
+    """Pick the solver with fewest vehicles, tie-broken by lowest metric_key value."""
+    valid = {name: s for name, s in summaries.items() if s["used_vehicles"] > 0}
+    if not valid:
+        return None
+    return min(valid, key=lambda n: (valid[n]["used_vehicles"], valid[n][metric_key]))
+
+
+def _base_method_name(name: str) -> str:
+    """Normalize an 'OR-Tools <X>' label to '<X>' so electric solutions (which
+    are inherently OR-Tools-based, e.g. 'Tabu') can be paired with their
+    gasoline OR-Tools counterpart (e.g. 'OR-Tools Tabu') for a like-for-like
+    distance comparison, including their '... Çoklu Tur' variants."""
+    return name.replace("OR-Tools ", "", 1).strip()
+
+
+def combined_routes_from_assignments(assignments, depot=0, mode="job_reassignment"):
+    """Flatten multi-trip vehicle assignments into per-vehicle routes,
+    inserting a depot visit between consecutive trips of the same vehicle."""
+    routes = []
+    for vehicle in assignments or []:
+        if mode == "route_preserving":
+            route = vehicle.get("combined_route", [])
+        else:
+            jobs = vehicle.get("jobs", [])
+            if not jobs:
+                continue
+            route = []
+            for i, job in enumerate(jobs):
+                route.extend(job.get("route", []))
+                if i < len(jobs) - 1:
+                    route.append(depot)
+        if route:
+            routes.append(route)
+    return routes
+
+
 def render_gasoline_ga_tab():
     st.header("9) Benzinli Araç Optimizasyonu")
 
@@ -593,6 +731,150 @@ def render_gasoline_ga_tab():
         key="tab9_gas_improvement_mode",
     )
 
+    st.markdown("### Benzinli Tabu ve ALNS")
+    st.caption("Bu iki çözücü yalnızca toplam yol mesafesini minimize eder; elektrik enerjisi hesabı kullanılmaz.")
+    gt1, gt2, gt3, gt4 = st.columns(4)
+    with gt1:
+        gas_tabu_iterations = st.number_input(
+            "Tabu iterasyon", min_value=50, max_value=5000, value=600, step=50,
+            key="tab9_gas_tabu_iterations",
+        )
+    with gt2:
+        gas_tabu_tenure = st.number_input(
+            "Tabu süresi", min_value=1, max_value=200, value=20, step=1,
+            key="tab9_gas_tabu_tenure",
+        )
+    with gt3:
+        gas_alns_iterations = st.number_input(
+            "ALNS iterasyon", min_value=50, max_value=5000, value=600, step=50,
+            key="tab9_gas_alns_iterations",
+        )
+    with gt4:
+        gas_alns_destroy_rate = st.slider(
+            "ALNS destroy oranı", min_value=0.05, max_value=0.60, value=0.20, step=0.05,
+            key="tab9_gas_alns_destroy_rate",
+        )
+
+    st.markdown("#### OR-Tools Tabu (Benzinli)")
+    st.caption("Elektrikli taraftaki 'Tabu' ile aynı OR-Tools motorunu ve arama gücünü kullanır (batarya yerine yakıt deposu kısıtıyla).")
+    ot1, ot2 = st.columns(2)
+    with ot1:
+        gas_ortools_time_limit = st.number_input(
+            "OR-Tools zaman limiti (sn)", min_value=1, max_value=120, value=15, step=1,
+            key="tab9_gas_ortools_time_limit",
+        )
+    with ot2:
+        gas_ortools_seed = st.number_input(
+            "OR-Tools random seed", min_value=0, value=42, key="tab9_gas_ortools_seed",
+        )
+
+    gt5, gt6, gt7 = st.columns(3)
+    with gt5:
+        if st.button("🧠 Benzinli Tabu (Basit) Çalıştır", key="tab9_run_gas_tabu"):
+            import time
+            from utils.gasoline_heuristics import solve_with_gasoline_tabu
+
+            sig = st.session_state.get("one_trip_signature")
+            cache_key = ("gas_tabu", sig, int(gas_tabu_iterations), int(gas_tabu_tenure), int(gas_seed))
+            cached = st.session_state["one_trip_cache"].get(cache_key)
+            if cached is not None:
+                result = cached["result"]
+                elapsed = float(cached["elapsed_s"])
+            else:
+                started = time.time()
+                with st.spinner("Benzinli Tabu Search çalışıyor..."):
+                    result = solve_with_gasoline_tabu(
+                        gas_data, iterations=int(gas_tabu_iterations),
+                        tabu_tenure=int(gas_tabu_tenure), seed=int(gas_seed),
+                    )
+                elapsed = time.time() - started
+                st.session_state["one_trip_cache"][cache_key] = {"result": result, "elapsed_s": elapsed}
+            st.session_state["gas_tabu_result"] = result
+            st.session_state["gas_tabu_runtime_s"] = elapsed
+            st.success(f"Tabu (Basit) tamamlandı: {result['best_distance']:.2f} km ({elapsed:.1f} sn)")
+
+    with gt7:
+        if st.button("🚀 Benzinli OR-Tools Tabu Çalıştır", key="tab9_run_gas_ortools_tabu"):
+            import time
+            from utils.ortools_tabu_gasoline_solver import solve_with_ortools_tabu_gasoline
+
+            sig = st.session_state.get("one_trip_signature")
+            cache_key = ("gas_ortools_tabu", sig, int(gas_ortools_time_limit), int(gas_ortools_seed))
+            cached = st.session_state["one_trip_cache"].get(cache_key)
+            if cached is not None:
+                ot_result = cached["result"]
+                ot_elapsed = float(cached["elapsed_s"])
+            else:
+                gas_data_for_ortools = dict(gas_data)
+                gas_data_for_ortools["fuel_liters_per_100km"] = GAS_LITERS_PER_100KM
+                gas_data_for_ortools["fuel_tank_liters"] = GAS_TANK_LITERS
+                started = time.time()
+                with st.spinner("Benzinli OR-Tools Tabu Search çalışıyor..."):
+                    ot_result = solve_with_ortools_tabu_gasoline(
+                        gas_data_for_ortools,
+                        time_limit_s=int(gas_ortools_time_limit),
+                        seed=int(gas_ortools_seed),
+                    )
+                ot_elapsed = time.time() - started
+                st.session_state["one_trip_cache"][cache_key] = {"result": ot_result, "elapsed_s": ot_elapsed}
+
+            if ot_result.get("solution") is not None:
+                ot_routes = extract_routes_from_ortools_result(
+                    ot_result, int(gas_data["num_vehicles"]), int(gas_data.get("depot", 0))
+                )
+                st.session_state["gas_ortools_tabu_result"] = {"routes": ot_routes}
+                st.session_state["gas_ortools_tabu_runtime_s"] = ot_elapsed
+                ot_summary = summarize_gasoline_routes(ot_routes, gas_data)
+                st.success(
+                    f"OR-Tools Tabu tamamlandı: {ot_summary['total_km']:.2f} km, "
+                    f"{ot_summary['used_vehicles']} araç ({ot_elapsed:.1f} sn)"
+                )
+            else:
+                st.session_state["gas_ortools_tabu_result"] = None
+                st.error("❌ OR-Tools çözüm bulamadı. Zaman limitini artırın.")
+
+    with gt6:
+        if st.button("🧩 Benzinli ALNS Çalıştır", key="tab9_run_gas_alns"):
+            import time
+            from utils.gasoline_heuristics import solve_with_gasoline_alns
+
+            sig = st.session_state.get("one_trip_signature")
+            cache_key = ("gas_alns", sig, int(gas_alns_iterations), float(gas_alns_destroy_rate), int(gas_seed))
+            cached = st.session_state["one_trip_cache"].get(cache_key)
+            if cached is not None:
+                result = cached["result"]
+                elapsed = float(cached["elapsed_s"])
+            else:
+                started = time.time()
+                with st.spinner("Benzinli ALNS çalışıyor..."):
+                    result = solve_with_gasoline_alns(
+                        gas_data, iterations=int(gas_alns_iterations),
+                        destroy_rate=float(gas_alns_destroy_rate), seed=int(gas_seed),
+                    )
+                elapsed = time.time() - started
+                st.session_state["one_trip_cache"][cache_key] = {"result": result, "elapsed_s": elapsed}
+            st.session_state["gas_alns_result"] = result
+            st.session_state["gas_alns_runtime_s"] = elapsed
+            st.success(f"ALNS tamamlandı: {result['best_distance']:.2f} km ({elapsed:.1f} sn)")
+
+    for solver_name, result_key, runtime_key in [
+        ("Tabu (Basit)", "gas_tabu_result", "gas_tabu_runtime_s"),
+        ("OR-Tools Tabu", "gas_ortools_tabu_result", "gas_ortools_tabu_runtime_s"),
+        ("ALNS", "gas_alns_result", "gas_alns_runtime_s"),
+    ]:
+        result = st.session_state.get(result_key)
+        if result is None:
+            continue
+        routes = result.get("routes", [])
+        summary = summarize_gasoline_routes(routes, gas_data)
+        st.markdown(f"### {solver_name} Sonucu")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Toplam Mesafe", f"{summary['total_km']:.2f} km")
+        m2.metric("Kullanılan Araç", summary["used_vehicles"])
+        m3.metric("Çözüm Süresi", f"{float(st.session_state.get(runtime_key) or 0.0):.1f} sn")
+        if summary["vehicle_rows"]:
+            st.dataframe(pd.DataFrame(summary["vehicle_rows"]), use_container_width=True)
+
     if st.button("⛽ Benzinli GA Çalıştır", key="tab9_run_gas_ga"):
         import time
 
@@ -649,6 +931,213 @@ def render_gasoline_ga_tab():
         st.session_state["gas_ga_runtime_s"] = gas_runtime
         st.session_state["gas_ga_summary"] = gas_summary
 
+    gas_multitrip_sources = {
+        "GA": st.session_state.get("gas_ga_routes"),
+        "Tabu (Basit)": (st.session_state.get("gas_tabu_result") or {}).get("routes"),
+        "OR-Tools Tabu": (st.session_state.get("gas_ortools_tabu_result") or {}).get("routes"),
+        "ALNS": (st.session_state.get("gas_alns_result") or {}).get("routes"),
+    }
+    gas_multitrip_sources = {
+        name: routes for name, routes in gas_multitrip_sources.items() if routes
+    }
+    st.markdown("### Benzinli Çoklu Tur — Basit Birleştirme (Greedy)")
+    st.caption("Aynı araç, vardiya ve depo yakıtı sınırları içinde birden fazla tur yapabilir. Her tur sonunda yük depoda boşaltılır.")
+    if not gas_multitrip_sources:
+        st.info("Önce benzinli GA, Tabu veya ALNS çözümünü çalıştırın.")
+    else:
+        mt_source = st.selectbox(
+            "Çoklu tur için başlangıç çözümü",
+            list(gas_multitrip_sources),
+            key="tab9_gas_multitrip_source",
+        )
+        if st.button("🚛 Benzinli Çoklu Turu Çalıştır", key="tab9_run_gas_multitrip"):
+            from utils.gasoline_heuristics import solve_with_gasoline_multitrip
+
+            with st.spinner("Benzinli çoklu tur çözümü hazırlanıyor..."):
+                multitrip_result = solve_with_gasoline_multitrip(
+                    gas_multitrip_sources[mt_source], gas_data,
+                )
+            st.session_state["gas_multitrip_result"] = multitrip_result
+            st.session_state["gas_multitrip_source"] = mt_source
+
+    gas_multitrip_result = st.session_state.get("gas_multitrip_result")
+    if gas_multitrip_result:
+        st.success(
+            f"Çoklu tur tamamlandı: {gas_multitrip_result['used_vehicles']} araç, "
+            f"{gas_multitrip_result['served_customers']} müşteri, "
+            f"{gas_multitrip_result['total_distance']:.2f} km"
+        )
+        multitrip_rows = []
+        for vehicle in gas_multitrip_result["vehicles"]:
+            for trip in vehicle["trips"]:
+                multitrip_rows.append({
+                    "Araç": f"Araç {vehicle['vehicle_id']}",
+                    "Tur": trip["trip_id"],
+                    "Müşteri": len(trip["route"]),
+                    "Mesafe (km)": round(trip["distance_km"], 2),
+                    "Süre (dk)": round(trip["time_min"], 1),
+                    "Yük (desi)": round(trip["load_desi"], 0),
+                    "Benzin (lt)": round(trip["fuel_liters"], 2),
+                })
+        if multitrip_rows:
+            st.dataframe(pd.DataFrame(multitrip_rows), use_container_width=True)
+
+    st.markdown("### Benzinli Çoklu Tur — Görev Yeniden Atama (ALNS+MIP / Tabu+MIP / GA+MIP)")
+    st.caption(
+        "Elektrikli taraftaki 'Görev Yeniden Atama' modunun aynısı: tek-tur rotaları görev olarak ele alıp "
+        "vardiya süresi + yakıt deposu kısıtları altında araçlara yeniden atar (basit birleştirmeden daha güçlü)."
+    )
+    if not gas_multitrip_sources:
+        st.info("Önce benzinli GA, Tabu veya ALNS çözümünü çalıştırın.")
+    else:
+        mt2_source = st.selectbox(
+            "Görev yeniden atama için başlangıç çözümü",
+            list(gas_multitrip_sources),
+            key="tab9_gas_mt2_source",
+        )
+        mt2_optimizer = st.selectbox(
+            "Yöntem",
+            ["ALNS + MIP", "Tabu + MIP", "Genetik Algoritma + MIP"],
+            index=0,
+            key="tab9_gas_mt2_optimizer",
+        )
+
+        gm1, gm2, gm3 = st.columns(3)
+        with gm1:
+            mt2_max_shift = st.number_input(
+                "Maksimum vardiya süresi (dk)", min_value=240, max_value=720, value=540, step=30,
+                key="tab9_gas_mt2_max_shift",
+            )
+        with gm2:
+            mt2_depot_service = st.number_input(
+                "Depo servis süresi (dk)", min_value=0, max_value=60, value=15, step=5,
+                key="tab9_gas_mt2_depot_service",
+            )
+        with gm3:
+            mt2_seed = st.number_input(
+                "Random seed", min_value=0, value=42, key="tab9_gas_mt2_seed",
+            )
+
+        gm4, gm5, gm6 = st.columns(3)
+        with gm4:
+            mt2_iterations = st.number_input(
+                "İterasyon / Generasyon", min_value=50, max_value=5000, value=400, step=50,
+                key="tab9_gas_mt2_iterations",
+            )
+        with gm5:
+            mt2_rate = st.slider(
+                "Destroy / Mutasyon oranı", min_value=0.10, max_value=0.60, value=0.25, step=0.05,
+                key="tab9_gas_mt2_rate",
+            )
+        with gm6:
+            mt2_mip_time = st.number_input(
+                "MIP polishing süre (sn)", min_value=1, max_value=30, value=5, step=1,
+                key="tab9_gas_mt2_mip_time",
+            )
+
+        mt2_ga_population = st.number_input(
+            "GA popülasyon boyutu (sadece GA+MIP için)", min_value=8, max_value=200, value=30, step=2,
+            key="tab9_gas_mt2_ga_population",
+        )
+        st.caption(f"Yakıt deposu: {GAS_TANK_LITERS:.0f} lt (araç başına kullanılabilir yakıt sınırı olarak kullanılır).")
+
+        if st.button("🚛 Benzinli Görev Yeniden Atamayı Çalıştır", key="tab9_run_gas_mt2"):
+            from utils.alns_multitrip_solver import (
+                solve_multitrip_alns_mip,
+                solve_multitrip_tabu_mip,
+                solve_multitrip_ga_mip,
+            )
+
+            mt2_D = np.array(gas_data["distance_km"], dtype=float)
+            mt2_T = np.array(gas_data["time_min"], dtype=float)
+            mt2_loads = np.array(gas_data["demand_desi"], dtype=float)
+            mt2_service = np.array(gas_data.get("service_min", np.zeros(len(mt2_loads))), dtype=float)
+            mt2_depot = int(gas_data.get("depot", 0))
+
+            mt2_routes = [r for r in gas_multitrip_sources[mt2_source] if r]
+            mt2_jobs = []
+            for i, route in enumerate(mt2_routes, start=1):
+                m = gasoline_route_metrics(route, mt2_D, mt2_T, mt2_loads, mt2_service, depot=mt2_depot)
+                mt2_jobs.append({
+                    "job_id": i,
+                    "route": route,
+                    "time_min": m["time_min"],
+                    "distance_km": m["distance_km"],
+                    "load_desi": m["load_desi"],
+                    "energy_kwh": m["fuel_liters"],  # generic resource field reused for fuel liters
+                })
+
+            with st.spinner(f"{mt2_optimizer} ile benzinli görevler araçlara atanıyor..."):
+                if mt2_optimizer == "ALNS + MIP":
+                    mt2_result = solve_multitrip_alns_mip(
+                        jobs=mt2_jobs,
+                        max_shift_duration=float(mt2_max_shift),
+                        usable_energy=float(GAS_TANK_LITERS),
+                        depot_service_time=float(mt2_depot_service),
+                        battery_capacity=float(GAS_TANK_LITERS),
+                        iterations=int(mt2_iterations),
+                        destroy_rate=float(mt2_rate),
+                        seed=int(mt2_seed),
+                        mip_time_limit_s=int(mt2_mip_time),
+                    )
+                elif mt2_optimizer == "Tabu + MIP":
+                    mt2_result = solve_multitrip_tabu_mip(
+                        jobs=mt2_jobs,
+                        max_shift_duration=float(mt2_max_shift),
+                        usable_energy=float(GAS_TANK_LITERS),
+                        depot_service_time=float(mt2_depot_service),
+                        battery_capacity=float(GAS_TANK_LITERS),
+                        iterations=int(mt2_iterations),
+                        tabu_tenure=max(5, int(round(mt2_rate * 100))),
+                        seed=int(mt2_seed),
+                        mip_time_limit_s=int(mt2_mip_time),
+                    )
+                else:
+                    mt2_result = solve_multitrip_ga_mip(
+                        jobs=mt2_jobs,
+                        max_shift_duration=float(mt2_max_shift),
+                        usable_energy=float(GAS_TANK_LITERS),
+                        depot_service_time=float(mt2_depot_service),
+                        battery_capacity=float(GAS_TANK_LITERS),
+                        iterations=int(mt2_iterations),
+                        mutation_rate=float(mt2_rate),
+                        seed=int(mt2_seed),
+                        mip_time_limit_s=int(mt2_mip_time),
+                        population_size=int(mt2_ga_population),
+                    )
+
+            mt2_assignments = mt2_result.get("assignments", [])
+            mt2_dropped = mt2_result.get("dropped_jobs", [])
+            if mt2_dropped:
+                msg = ", ".join([f"G{j.get('job_id', '?')}" for j in mt2_dropped[:10]])
+                st.warning(f"{len(mt2_dropped)} görev atanamadı (süre/yakıt aşımı): {msg}")
+
+            st.session_state["gas_mt2_assignments"] = mt2_assignments
+            st.session_state["gas_mt2_source"] = mt2_source
+            st.session_state["gas_mt2_optimizer"] = mt2_optimizer
+            st.text_area(
+                f"{mt2_optimizer} Log", value=mt2_result.get("log", ""), height=180, key="tab9_gas_mt2_log",
+            )
+
+    gas_mt2_assignments = st.session_state.get("gas_mt2_assignments")
+    if gas_mt2_assignments:
+        st.markdown("#### Görev Yeniden Atama Sonucu")
+        mt2_rows = []
+        for v in gas_mt2_assignments:
+            mt2_rows.append({
+                "Araç": f"Araç {v.get('vehicle_id')}",
+                "Görev Sayısı": v.get("num_trips", len(v.get("jobs", []))),
+                "Süre (dk)": round(float(v.get("time_min", 0.0)), 1),
+                "Mesafe (km)": round(float(v.get("distance_km", 0.0)), 2),
+                "Yük (desi)": round(float(v.get("load_desi", 0.0)), 0),
+                "Benzin (lt)": round(float(v.get("energy_kwh", 0.0)), 2),
+            })
+        st.dataframe(pd.DataFrame(mt2_rows), use_container_width=True)
+        gm_k1, gm_k2, gm_k3 = st.columns(3)
+        gm_k1.metric("Kullanılan Araç", len(gas_mt2_assignments))
+        gm_k2.metric("Toplam Mesafe", f"{sum(r['Mesafe (km)'] for r in mt2_rows):.2f} km")
+        gm_k3.metric("Toplam Benzin", f"{sum(r['Benzin (lt)'] for r in mt2_rows):.2f} lt")
+
     gas_ga_summary = st.session_state.get("gas_ga_summary")
     gas_ga_runtime = st.session_state.get("gas_ga_runtime_s")
     if gas_ga_summary:
@@ -664,6 +1153,99 @@ def render_gasoline_ga_tab():
 
         if gas_ga_summary["vehicle_rows"]:
             st.dataframe(pd.DataFrame(gas_ga_summary["vehicle_rows"]), use_container_width=True)
+
+        if st.button("🗺 Benzinli Rotaları Haritada Göster", key="tab9_show_gas_map"):
+            osrm_client = st.session_state.get("osrm_client")
+            available_gas_solutions = {
+                "GA": st.session_state.get("gas_ga_routes"),
+                "Tabu (Basit)": (st.session_state.get("gas_tabu_result") or {}).get("routes"),
+                "OR-Tools Tabu": (st.session_state.get("gas_ortools_tabu_result") or {}).get("routes"),
+                "ALNS": (st.session_state.get("gas_alns_result") or {}).get("routes"),
+                "Çoklu Tur": (st.session_state.get("gas_multitrip_result") or {}).get("routes"),
+            }
+            available_gas_solutions = {
+                name: routes for name, routes in available_gas_solutions.items() if routes
+            }
+
+            if osrm_client is None:
+                st.warning("Harita için OSRM istemcisi hazır değil. Önce OSRM rotalarını oluşturun.")
+            elif not available_gas_solutions:
+                st.info("Önce benzinli GA, Tabu veya ALNS çözümünü çalıştırın.")
+            else:
+                selected_gas_solver = st.selectbox(
+                    "Haritada gösterilecek çözüm",
+                    list(available_gas_solutions),
+                    key="tab9_gas_map_solver",
+                )
+                gas_routes = available_gas_solutions[selected_gas_solver]
+                gas_map_data = dict(gas_data)
+                gas_map_data["num_vehicles"] = len(gas_routes)
+                with st.spinner("Benzinli rotalar için harita oluşturuluyor..."):
+                    gas_map = visualize_routes_osrm(
+                        depot_lat=DEPOT_LAT,
+                        depot_lon=DEPOT_LON,
+                        df_orders=gas_df_orders,
+                        data=gas_map_data,
+                        routing=None,
+                        manager=None,
+                        solution={"routes": gas_routes},
+                        time_dim=None,
+                        energy_dim=None,
+                        osrm_client=osrm_client,
+                        weekday=st.session_state.get("selected_weekday"),
+                        route_labels=[f"Benzinli {selected_gas_solver} Araç {index + 1}" for index in range(len(gas_routes))],
+                        fuel_mode=True,
+                        fuel_liters_per_100km=GAS_LITERS_PER_100KM,
+                        fuel_tank_liters=GAS_TANK_LITERS,
+                    )
+                render_folium_safe(gas_map, width=1200, height=800, key="tab9_gas_map")
+
+    if not gas_ga_summary and (
+        st.session_state.get("gas_tabu_result")
+        or st.session_state.get("gas_alns_result")
+        or st.session_state.get("gas_multitrip_result")
+    ):
+        if st.button("🗺 Benzinli Rotaları Haritada Göster", key="tab9_show_gas_map_without_ga"):
+            osrm_client = st.session_state.get("osrm_client")
+            available_gas_solutions = {
+                "Tabu (Basit)": (st.session_state.get("gas_tabu_result") or {}).get("routes"),
+                "OR-Tools Tabu": (st.session_state.get("gas_ortools_tabu_result") or {}).get("routes"),
+                "ALNS": (st.session_state.get("gas_alns_result") or {}).get("routes"),
+                "Çoklu Tur": (st.session_state.get("gas_multitrip_result") or {}).get("routes"),
+            }
+            available_gas_solutions = {
+                name: routes for name, routes in available_gas_solutions.items() if routes
+            }
+            if osrm_client is None:
+                st.warning("Harita için OSRM istemcisi hazır değil.")
+            else:
+                selected_gas_solver = st.selectbox(
+                    "Haritada gösterilecek çözüm",
+                    list(available_gas_solutions),
+                    key="tab9_gas_map_solver_without_ga",
+                )
+                gas_routes = available_gas_solutions[selected_gas_solver]
+                gas_map_data = dict(gas_data)
+                gas_map_data["num_vehicles"] = len(gas_routes)
+                with st.spinner("Benzinli rotalar için harita oluşturuluyor..."):
+                    gas_map = visualize_routes_osrm(
+                        depot_lat=DEPOT_LAT,
+                        depot_lon=DEPOT_LON,
+                        df_orders=gas_df_orders,
+                        data=gas_map_data,
+                        routing=None,
+                        manager=None,
+                        solution={"routes": gas_routes},
+                        time_dim=None,
+                        energy_dim=None,
+                        osrm_client=osrm_client,
+                        weekday=st.session_state.get("selected_weekday"),
+                        route_labels=[f"Benzinli {selected_gas_solver} Araç {index + 1}" for index in range(len(gas_routes))],
+                        fuel_mode=True,
+                        fuel_liters_per_100km=GAS_LITERS_PER_100KM,
+                        fuel_tank_liters=GAS_TANK_LITERS,
+                    )
+                render_folium_safe(gas_map, width=1200, height=800, key="tab9_gas_map_without_ga")
 
 
 # =========================================================
@@ -1090,7 +1672,7 @@ def evrp_feasibility_detailed(data, work_start_min=9*60, work_end_min=18*60):
 # =========================================================
 # MAIN TABS (Adres / Orders / Map / OSRM)
 # =========================================================
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs(
     [
         "1️⃣ Adres → Koordinat",
         "2️⃣ Sipariş Oluştur",
@@ -1101,6 +1683,8 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
         "7️⃣ Çoklu Görev Optimizasyonu",
         "8️⃣ Sonuç Gösterimi",
         "9️⃣ Benzinli Araçlar",
+        "🔟 Elektrikli vs Benzinli",
+        "1️⃣1️⃣ Dış Çözüm Analizi",
     ]
 )
 
@@ -1586,10 +2170,12 @@ with tab3:
         avg_lat = df_orders["Enlem"].mean()
         avg_lon = df_orders["Boylam"].mean()
 
+        _carto_tiles, _carto_attr = get_carto_tile_config()
         m = folium.Map(
             location=[avg_lat, avg_lon],
             zoom_start=11,
-            tiles="cartodbpositron",
+            tiles=_carto_tiles,
+            attr=_carto_attr,
         )
 
         # depot
@@ -2039,10 +2625,9 @@ with tab6:
             max_work_minutes=9*60,
         )
         
-        # Use the maximum of calculated minimum and user input
-        # (but prefer minimum if it's feasible)
-        actual_num_vehicles = max(min_vehicles, 1)
-        
+        # Use the user's input, but never go below the calculated feasibility minimum
+        actual_num_vehicles = max(min_vehicles, int(num_vehicles))
+
         st.info(f"📊 Hesaplanan minimum araç sayısı: **{min_vehicles}** | Kullanıcı girişi: {int(num_vehicles)} → **{actual_num_vehicles}** araç kullanılacak")
 
         T_by_hour = st.session_state.get("T_by_hour")
@@ -2084,6 +2669,12 @@ with tab6:
         st.session_state["gas_ga_summary"] = None
         st.session_state["gas_ga_best_distance"] = None
         st.session_state["gas_ga_runtime_s"] = None
+        st.session_state["gas_tabu_result"] = None
+        st.session_state["gas_tabu_runtime_s"] = None
+        st.session_state["gas_alns_result"] = None
+        st.session_state["gas_alns_runtime_s"] = None
+        st.session_state["gas_multitrip_result"] = None
+        st.session_state["gas_multitrip_source"] = None
 
         st.success("EVRP modeli başarıyla oluşturuldu.")
         st.subheader("🧪 Detaylı Feasibility Analizi")
@@ -3481,28 +4072,30 @@ with tab7:
 
         if st.button("🚀 Multi-Trip Optimizasyonu Çalıştır", type="primary", key="run_multitrip"):
             if multitrip_mode == "Rota Koruma Modu":
-                # Route-preserving mode: merge routes into fewer vehicles
-                from utils.multitrip_route_splitter import (
-                    merge_routes_into_vehicles,
-                )
+                # Route-preserving mode with Tabu Search optimization
+                from utils.multitrip_solver import stack_routes_optimal_tabu
 
-                with st.spinner("Rotalar birleştiriliyor (müşteri sırası korunuyor)..."):
+                with st.spinner("Rotalar optimize ediliyor (Tabu Arama ile)..."):
                     # Prepare data
                     D = st.session_state.get("osrm_D")
                     T = st.session_state.get("osrm_T")
-                    
+
                     if D is None or T is None:
                         st.error("❌ OSRM matrisleri gerekli. Önce Tab 4'te matrisleri hesaplayın.")
                     else:
                         # Get constraint values
                         battery_capacity_val = float(data.get("battery_capacity", 100.0))
                         vehicle_capacity_val = float(data.get("vehicle_cap_desi", 4500))
-                        
+
                         demand_arr = np.array(data.get("demand_desi", []))
                         service_arr = np.array(data.get("service_min", []))
-                        
-                        # Merge routes into fewer vehicles
-                        merged_vehicles = merge_routes_into_vehicles(
+
+                        # Determine objective based on vehicle type
+                        vehicle_type = st.session_state.get("vehicle_type_selector", "elektrikli")
+                        objective_mode = "energy" if vehicle_type == "elektrikli" else "distance"
+
+                        # Stack routes using Tabu Search optimization
+                        stacked_routes, metrics = stack_routes_optimal_tabu(
                             routes=original_routes,
                             D=D,
                             T=T,
@@ -3511,23 +4104,28 @@ with tab7:
                             battery_capacity=battery_capacity_val,
                             vehicle_capacity=vehicle_capacity_val,
                             max_shift_duration=float(max_shift_duration),
-                            min_return_battery_pct=float(min_return_pct),
+                            objective=objective_mode,
                             depot=depot,
+                            tabu_iterations=500,
+                            tabu_tenure=10,
                         )
-                        
+
                         # Convert to assignment format for display
                         assignments = []
-                        for vehicle in merged_vehicles:
+                        for v_idx, (trips, metric) in enumerate(zip(stacked_routes, metrics)):
+                            # Flatten all trips into one combined route for display
+                            combined_route = [node for trip in trips for node in trip]
+
                             assignments.append({
-                                "vehicle_id": vehicle["vehicle_id"],
-                                "num_trips": vehicle["num_routes_merged"],
-                                "original_routes": vehicle["original_route_indices"],
-                                "combined_route": vehicle["combined_route"],
-                                "time_min": vehicle["time_min"],
-                                "distance_km": vehicle["distance_km"],
-                                "energy_kwh": vehicle["energy_kwh"],
-                                "load_desi": vehicle["load_desi"],
-                                "trips": [{"nodes": vehicle["combined_route"]}],  # For compatibility
+                                "vehicle_id": v_idx,
+                                "num_trips": metric["num_trips"],
+                                "original_routes": metric["trip_indices"],
+                                "combined_route": combined_route,
+                                "time_min": metric["total_time_min"],
+                                "distance_km": metric["total_distance_km"],
+                                "energy_kwh": metric["total_energy_kwh"],
+                                "load_desi": metric["total_load_desi"],
+                                "trips": [{"nodes": trip} for trip in trips],
                             })
                         
                         # Store in session
@@ -4022,6 +4620,8 @@ with tab8:
                         for src_name in ["Tabu", "GA", "ALNS"]
                     }
                     detail_rows = []
+                    # Raw assignments per (one-trip source, optimizer), reused by Tab 10 for EV vs Gasoline comparison.
+                    all_assignments = {}
 
                     progress_bar = st.progress(0)
                     status_text = st.empty()
@@ -4146,6 +4746,8 @@ with tab8:
                                 st.warning(f"⚠️ {src_name} + {opt_name}: Atama yok")
                                 continue
 
+                            all_assignments.setdefault(src_name, {})[opt_name] = assignments
+
                             mt_vehicles = len(assignments)
                             mt_energy = sum(float(a.get("energy_kwh", 0.0)) for a in assignments)
                             delta_vehicles = mt_vehicles - one_trip_vehicles
@@ -4185,6 +4787,7 @@ with tab8:
 
                     st.session_state["tab8_matrix_data"] = matrix_data
                     st.session_state["tab8_matrix_details"] = detail_rows
+                    st.session_state["tab8_assignments"] = all_assignments
 
                 except Exception as e:
                     st.error(f"❌ Beklenmeyen hata: {str(e)}")
@@ -4207,3 +4810,665 @@ with tab8:
 
 with tab9:
     render_gasoline_ga_tab()
+
+
+# =========================================================
+# 🔟 ELEKTRİKLİ vs BENZİNLİ KARŞILAŞTIRMA
+# =========================================================
+with tab10:
+    st.header("10) Elektrikli vs Benzinli Araç Karşılaştırması")
+
+    cmp_data = st.session_state.get("ortools_data")
+    cmp_df_orders = st.session_state.get("orders_df")
+
+    if cmp_data is None or cmp_df_orders is None:
+        st.info("Önce 6️⃣ Problem Çözümü sekmesinde modeli oluşturun.")
+    else:
+        cmp_battery_capacity = float(cmp_data.get("battery_capacity", 100.0))
+        cmp_depot = int(cmp_data.get("depot", 0))
+
+        # ---- Collect electric (EV) solutions ----
+        electric_solutions = {}
+        cmp_tabu_result = st.session_state.get("tabu_result")
+        if cmp_tabu_result and cmp_tabu_result.get("solution") is not None:
+            extracted = extract_routes_from_ortools_result(
+                cmp_tabu_result, int(cmp_data["num_vehicles"]), cmp_depot
+            )
+            if extracted:
+                electric_solutions["Tabu"] = extracted
+
+        cmp_ga_routes = st.session_state.get("ga_best_routes")
+        if cmp_ga_routes:
+            electric_solutions["GA"] = cmp_ga_routes
+
+        cmp_alns_routes = st.session_state.get("alns_routes")
+        if cmp_alns_routes:
+            electric_solutions["ALNS"] = cmp_alns_routes
+
+        # Electric multi-trip solutions (8️⃣ Sonuç Gösterimi'nde üretilen 3x3 matris atamaları)
+        cmp_tab8_assignments = st.session_state.get("tab8_assignments") or {}
+        for src_name, opt_map in cmp_tab8_assignments.items():
+            for opt_name, assignments in opt_map.items():
+                combined = combined_routes_from_assignments(assignments, cmp_depot)
+                if combined:
+                    electric_solutions[f"{src_name} → {opt_name} (Çoklu Tur)"] = combined
+
+        # Electric multi-trip solution (7️⃣ Çoklu Görev Optimizasyonu'nda üretilen tekil çoklu tur)
+        cmp_mt_assignments = st.session_state.get("multitrip_assignments")
+        if cmp_mt_assignments:
+            cmp_mt_mode = st.session_state.get("multitrip_mode", "job_reassignment")
+            cmp_mt_base = st.session_state.get("multitrip_base_solution", "")
+            mt_base_short = {
+                "Tabu Search": "Tabu",
+                "Genetic Algorithm": "GA",
+                "ALNS": "ALNS",
+            }.get(cmp_mt_base, cmp_mt_base or "Elektrikli")
+            mt_combined = combined_routes_from_assignments(cmp_mt_assignments, cmp_depot, mode=cmp_mt_mode)
+            if mt_combined:
+                electric_solutions[f"{mt_base_short} Çoklu Tur"] = mt_combined
+
+        # ---- Collect gasoline solutions ----
+        gasoline_solutions = {
+            "GA": st.session_state.get("gas_ga_routes"),
+            "Tabu (Basit)": (st.session_state.get("gas_tabu_result") or {}).get("routes"),
+            "OR-Tools Tabu": (st.session_state.get("gas_ortools_tabu_result") or {}).get("routes"),
+            "ALNS": (st.session_state.get("gas_alns_result") or {}).get("routes"),
+        }
+        cmp_gas_mt_result = st.session_state.get("gas_multitrip_result")
+        if cmp_gas_mt_result and cmp_gas_mt_result.get("routes"):
+            cmp_gas_mt_source = st.session_state.get("gas_multitrip_source")
+            gas_mt_label = f"{cmp_gas_mt_source} Çoklu Tur (Basit)" if cmp_gas_mt_source else "Çoklu Tur (Basit)"
+            gasoline_solutions[gas_mt_label] = cmp_gas_mt_result["routes"]
+
+        cmp_gas_mt2_assignments = st.session_state.get("gas_mt2_assignments")
+        if cmp_gas_mt2_assignments:
+            cmp_gas_mt2_source = st.session_state.get("gas_mt2_source")
+            gas_mt2_combined = combined_routes_from_assignments(cmp_gas_mt2_assignments, cmp_depot, mode="job_reassignment")
+            if gas_mt2_combined:
+                gas_mt2_label = f"{cmp_gas_mt2_source} Çoklu Tur" if cmp_gas_mt2_source else "Çoklu Tur (Görev Yeniden Atama)"
+                gasoline_solutions[gas_mt2_label] = gas_mt2_combined
+        gasoline_solutions = {name: r for name, r in gasoline_solutions.items() if r}
+
+        if not electric_solutions:
+            st.warning("Önce 7️⃣ Çoklu Görev Optimizasyonu sekmesinde Tabu, GA veya ALNS ile elektrikli çözüm üretin.")
+        elif not gasoline_solutions:
+            st.warning("Önce 9️⃣ Benzinli Araçlar sekmesinde bir benzinli çözüm üretin.")
+        else:
+            if cmp_tab8_assignments or any("Çoklu Tur" in n for n in electric_solutions):
+                st.caption(
+                    "💡 Çoklu tur karşılaştırması için: elektrikli tarafta \"<Kaynak> Çoklu Tur\" "
+                    "(veya 8️⃣'den \"<Kaynak> → <Optimizer> (Çoklu Tur)\") seçin, benzinli tarafta ise "
+                    "aynı kaynaklı \"<Kaynak> Çoklu Tur\" seçin — örn. \"Tabu Çoklu Tur\" vs \"OR-Tools Tabu Çoklu Tur\" "
+                    "en adil karşılaştırmadır çünkü ikisi de aynı OR-Tools motorunu kullanır."
+                )
+            electric_summaries = {
+                name: summarize_electric_routes(routes, cmp_data, cmp_battery_capacity)
+                for name, routes in electric_solutions.items()
+            }
+            gasoline_summaries = {
+                name: summarize_gasoline_routes(routes, cmp_data)
+                for name, routes in gasoline_solutions.items()
+            }
+
+            best_electric_name = _pick_best_summary(electric_summaries, "total_energy_kwh")
+            best_gasoline_name = _pick_best_summary(gasoline_summaries, "total_fuel_liters")
+
+            st.markdown("### Karşılaştırılacak Çözümler")
+            sel1, sel2 = st.columns(2)
+            with sel1:
+                selected_electric = st.selectbox(
+                    "Elektrikli çözüm",
+                    list(electric_summaries),
+                    index=list(electric_summaries).index(best_electric_name) if best_electric_name else 0,
+                    key="tab10_electric_solver",
+                )
+            with sel2:
+                selected_gasoline = st.selectbox(
+                    "Benzinli çözüm",
+                    list(gasoline_summaries),
+                    index=list(gasoline_summaries).index(best_gasoline_name) if best_gasoline_name else 0,
+                    key="tab10_gasoline_solver",
+                )
+
+            elec_summary = electric_summaries[selected_electric]
+            gas_summary = gasoline_summaries[selected_gasoline]
+
+            st.caption(
+                f"En iyi elektrikli çözüm: **{best_electric_name}** ({electric_summaries[best_electric_name]['used_vehicles']} araç, "
+                f"{electric_summaries[best_electric_name]['total_energy_kwh']:.2f} kWh) | "
+                f"En iyi benzinli çözüm: **{best_gasoline_name}** ({gasoline_summaries[best_gasoline_name]['used_vehicles']} araç, "
+                f"{gasoline_summaries[best_gasoline_name]['total_fuel_liters']:.2f} lt)"
+            )
+
+            st.markdown("### Maliyet ve Emisyon Varsayımları")
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                price_kwh = st.number_input(
+                    "Elektrik fiyatı (TL/kWh)", min_value=0.0,
+                    value=DEFAULT_ELECTRICITY_PRICE_TL_PER_KWH, step=0.1, key="tab10_price_kwh",
+                )
+            with c2:
+                price_liter = st.number_input(
+                    "Benzin fiyatı (TL/lt)", min_value=0.0,
+                    value=DEFAULT_GASOLINE_PRICE_TL_PER_LITER, step=1.0, key="tab10_price_liter",
+                )
+            with c3:
+                co2_per_kwh = st.number_input(
+                    "CO2 (kg/kWh, şebeke)", min_value=0.0,
+                    value=DEFAULT_CO2_KG_PER_KWH_GRID, step=0.05, key="tab10_co2_kwh",
+                )
+            with c4:
+                co2_per_liter = st.number_input(
+                    "CO2 (kg/lt, benzin)", min_value=0.0,
+                    value=DEFAULT_CO2_KG_PER_LITER_GASOLINE, step=0.05, key="tab10_co2_liter",
+                )
+
+            elec_cost = elec_summary["total_energy_kwh"] * price_kwh
+            gas_cost = gas_summary["total_fuel_liters"] * price_liter
+            elec_co2 = elec_summary["total_energy_kwh"] * co2_per_kwh
+            gas_co2 = gas_summary["total_fuel_liters"] * co2_per_liter
+
+            def _delta_pct(elec_val, gas_val):
+                if gas_val == 0:
+                    return 0.0
+                return (gas_val - elec_val) / gas_val * 100.0
+
+            # ---- Main comparison table ----
+            st.markdown("### Genel Karşılaştırma")
+            main_table = pd.DataFrame(
+                [
+                    {
+                        "Metrik": "Kullanılan Araç Sayısı",
+                        "Elektrikli": elec_summary["used_vehicles"],
+                        "Benzinli": gas_summary["used_vehicles"],
+                        "Fark (Benzinli - Elektrikli)": gas_summary["used_vehicles"] - elec_summary["used_vehicles"],
+                    },
+                    {
+                        "Metrik": "Toplam Mesafe (km)",
+                        "Elektrikli": elec_summary["total_km"],
+                        "Benzinli": gas_summary["total_km"],
+                        "Fark (Benzinli - Elektrikli)": round(gas_summary["total_km"] - elec_summary["total_km"], 2),
+                    },
+                    {
+                        "Metrik": "Toplam Süre (dk)",
+                        "Elektrikli": elec_summary["total_time"],
+                        "Benzinli": gas_summary["total_time"],
+                        "Fark (Benzinli - Elektrikli)": round(gas_summary["total_time"] - elec_summary["total_time"], 1),
+                    },
+                    {
+                        "Metrik": "Toplam Enerji Tüketimi",
+                        "Elektrikli": f"{elec_summary['total_energy_kwh']:.2f} kWh",
+                        "Benzinli": f"{gas_summary['total_fuel_liters']:.2f} lt",
+                        "Fark (Benzinli - Elektrikli)": "-",
+                    },
+                    {
+                        "Metrik": "Enerji Maliyeti (TL)",
+                        "Elektrikli": round(elec_cost, 2),
+                        "Benzinli": round(gas_cost, 2),
+                        "Fark (Benzinli - Elektrikli)": round(gas_cost - elec_cost, 2),
+                    },
+                    {
+                        "Metrik": "CO2 Emisyonu (kg)",
+                        "Elektrikli": round(elec_co2, 2),
+                        "Benzinli": round(gas_co2, 2),
+                        "Fark (Benzinli - Elektrikli)": round(gas_co2 - elec_co2, 2),
+                    },
+                ]
+            )
+            st.dataframe(main_table, use_container_width=True, hide_index=True)
+
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                st.metric(
+                    "Araç Tasarrufu",
+                    f"{gas_summary['used_vehicles'] - elec_summary['used_vehicles']:+d} araç",
+                )
+            with k2:
+                st.metric(
+                    "Maliyet Tasarrufu",
+                    f"{gas_cost - elec_cost:+.2f} TL",
+                    delta=f"{_delta_pct(elec_cost, gas_cost):.1f}%",
+                )
+            with k3:
+                st.metric(
+                    "CO2 Tasarrufu",
+                    f"{gas_co2 - elec_co2:+.2f} kg",
+                    delta=f"{_delta_pct(elec_co2, gas_co2):.1f}%",
+                )
+
+            # ---- Same-method distance comparison (e.g. Tabu vs Tabu, Çoklu Tur vs Çoklu Tur) ----
+            st.markdown("### Mesafe Karşılaştırması (Aynı Yöntem)")
+            st.caption(
+                "Aynı temel yöntemi (Tabu / GA / ALNS / Çoklu Tur) kullanan elektrikli ve benzinli çözümler "
+                "eşleştirilerek yalnızca km cinsinden saf mesafe farkı gösterilir."
+            )
+            distance_rows = []
+            for e_name, e_sum in electric_summaries.items():
+                e_base = _base_method_name(e_name)
+                match_g_name = next(
+                    (g_name for g_name in gasoline_summaries if _base_method_name(g_name) == e_base),
+                    None,
+                )
+                if match_g_name is None:
+                    continue
+                g_sum = gasoline_summaries[match_g_name]
+                diff_km = g_sum["total_km"] - e_sum["total_km"]
+                diff_pct = (diff_km / g_sum["total_km"] * 100.0) if g_sum["total_km"] else 0.0
+                distance_rows.append(
+                    {
+                        "Elektrikli Çözüm": e_name,
+                        "Benzinli Eşleşme": match_g_name,
+                        "Elektrikli Araç": e_sum["used_vehicles"],
+                        "Benzinli Araç": g_sum["used_vehicles"],
+                        "Elektrikli Mesafe (km)": e_sum["total_km"],
+                        "Benzinli Mesafe (km)": g_sum["total_km"],
+                        "Fark (km, Benzinli-Elektrikli)": round(diff_km, 2),
+                        "Fark (%)": round(diff_pct, 1),
+                    }
+                )
+
+            if distance_rows:
+                st.dataframe(pd.DataFrame(distance_rows), use_container_width=True, hide_index=True)
+            else:
+                st.info("Aynı yöntemle üretilmiş elektrikli/benzinli çözüm çifti bulunamadı (örn. her iki tarafta da Tabu çalıştırın).")
+
+            # ---- All-solver overview tables ----
+            st.markdown("### Tüm Elektrikli Çözümler")
+            elec_overview = pd.DataFrame(
+                [
+                    {
+                        "Çözüm": name,
+                        "Kullanılan Araç": s["used_vehicles"],
+                        "Toplam Mesafe (km)": s["total_km"],
+                        "Toplam Süre (dk)": s["total_time"],
+                        "Toplam Enerji (kWh)": s["total_energy_kwh"],
+                        "Maliyet (TL)": round(s["total_energy_kwh"] * price_kwh, 2),
+                        "CO2 (kg)": round(s["total_energy_kwh"] * co2_per_kwh, 2),
+                    }
+                    for name, s in electric_summaries.items()
+                ]
+            )
+            st.dataframe(elec_overview, use_container_width=True, hide_index=True)
+
+            st.markdown("### Tüm Benzinli Çözümler")
+            gas_overview = pd.DataFrame(
+                [
+                    {
+                        "Çözüm": name,
+                        "Kullanılan Araç": s["used_vehicles"],
+                        "Toplam Mesafe (km)": s["total_km"],
+                        "Toplam Süre (dk)": s["total_time"],
+                        "Toplam Yakıt (lt)": s["total_fuel_liters"],
+                        "Maliyet (TL)": round(s["total_fuel_liters"] * price_liter, 2),
+                        "CO2 (kg)": round(s["total_fuel_liters"] * co2_per_liter, 2),
+                    }
+                    for name, s in gasoline_summaries.items()
+                ]
+            )
+            st.dataframe(gas_overview, use_container_width=True, hide_index=True)
+
+            # ---- Per-vehicle detail tables for the selected solutions ----
+            st.markdown("### Seçili Çözümler İçin Araç Bazlı Detay")
+            d1, d2 = st.columns(2)
+            with d1:
+                st.markdown(f"**Elektrikli — {selected_electric}**")
+                if elec_summary["vehicle_rows"]:
+                    st.dataframe(pd.DataFrame(elec_summary["vehicle_rows"]), use_container_width=True, hide_index=True)
+            with d2:
+                st.markdown(f"**Benzinli — {selected_gasoline}**")
+                if gas_summary["vehicle_rows"]:
+                    st.dataframe(pd.DataFrame(gas_summary["vehicle_rows"]), use_container_width=True, hide_index=True)
+
+            # ---- Map comparison ----
+            st.markdown("### Haritada Karşılaştırma")
+            if st.button("🗺 Rotaları Haritada Karşılaştır", key="tab10_show_maps"):
+                cmp_osrm_client = st.session_state.get("osrm_client")
+                if cmp_osrm_client is None:
+                    st.warning("Harita için OSRM istemcisi hazır değil. Önce OSRM rotalarını oluşturun.")
+                else:
+                    elec_routes_for_map = electric_solutions[selected_electric]
+                    gas_routes_for_map = gasoline_solutions[selected_gasoline]
+
+                    map_col1, map_col2 = st.columns(2)
+                    with map_col1:
+                        st.markdown(f"#### Elektrikli — {selected_electric}")
+                        with st.spinner("Elektrikli rotalar için harita oluşturuluyor..."):
+                            elec_map_data = dict(cmp_data)
+                            elec_map_data["num_vehicles"] = len(elec_routes_for_map)
+                            m_elec = visualize_routes_osrm(
+                                depot_lat=DEPOT_LAT,
+                                depot_lon=DEPOT_LON,
+                                df_orders=cmp_df_orders,
+                                data=elec_map_data,
+                                routing=None,
+                                manager=None,
+                                solution={"routes": elec_routes_for_map},
+                                time_dim=None,
+                                energy_dim=None,
+                                osrm_client=cmp_osrm_client,
+                                weekday=st.session_state.get("selected_weekday"),
+                                route_labels=[f"EV {selected_electric} Araç {i + 1}" for i in range(len(elec_routes_for_map))],
+                            )
+                            render_folium_safe(m_elec, width=550, height=500, key="tab10_electric_map")
+                    with map_col2:
+                        st.markdown(f"#### Benzinli — {selected_gasoline}")
+                        with st.spinner("Benzinli rotalar için harita oluşturuluyor..."):
+                            gas_map_data = dict(cmp_data)
+                            gas_map_data["num_vehicles"] = len(gas_routes_for_map)
+                            m_gas = visualize_routes_osrm(
+                                depot_lat=DEPOT_LAT,
+                                depot_lon=DEPOT_LON,
+                                df_orders=cmp_df_orders,
+                                data=gas_map_data,
+                                routing=None,
+                                manager=None,
+                                solution={"routes": gas_routes_for_map},
+                                time_dim=None,
+                                energy_dim=None,
+                                osrm_client=cmp_osrm_client,
+                                weekday=st.session_state.get("selected_weekday"),
+                                route_labels=[f"Benzinli {selected_gasoline} Araç {i + 1}" for i in range(len(gas_routes_for_map))],
+                                fuel_mode=True,
+                                fuel_liters_per_100km=GAS_LITERS_PER_100KM,
+                                fuel_tank_liters=GAS_TANK_LITERS,
+                            )
+                            render_folium_safe(m_gas, width=550, height=500, key="tab10_gasoline_map")
+                            render_folium_safe(m_gas, width=550, height=500, key="tab10_gasoline_map")
+
+# =================================================================
+# TAB 11: EXTERNAL SOLUTION ANALYSIS
+# =================================================================
+
+# Updated Tab 11 section with proper constraints and service times
+
+# Fixed Tab 11 with proper index handling
+
+with tab11:
+    st.header("11️⃣ Dış Çözüm Analizi")
+    st.markdown("Başka bir rota optimizatöründen gelen çözümü yükle, analiz et ve karşılaştır.")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        uploaded_file = st.file_uploader(
+            "Excel dosyasını yükle (id, Plaka, sıra, enlem, boylam, desi, ürün)",
+            type=["xlsx", "xls", "csv"],
+            key="tab11_upload"
+        )
+
+    with col2:
+        compare_mode = st.radio(
+            "Hangi araçla karşılaştır?",
+            options=["Elektrikli", "Benzinli", "Her İkisi"],
+            index=0,
+            key="tab11_compare_mode"
+        )
+
+    if uploaded_file is not None:
+        st.info("📂 Dosya yükleniyor...")
+
+        try:
+            if uploaded_file.name.endswith('.csv'):
+                df_external = pd.read_csv(uploaded_file)
+            else:
+                df_external = pd.read_excel(uploaded_file)
+
+            from utils.external_solution_analyzer import (
+                parse_excel_solution,
+                analyze_solution,
+            )
+
+            # Parse routes
+            routes_external, metadata_ext = parse_excel_solution(df_external)
+
+            st.success(f"✅ {len(routes_external)} araç ile {len(df_external)} sipariş yüklendi")
+
+# Replace the OSRM matrix selection in Tab 11
+
+            # Get OSRM matrices (prefer traffic-aware if available)
+            D_ext = st.session_state.get("osrm_D")
+            T_ext = st.session_state.get("osrm_T_by_hour")  # Traffic-aware matrix
+            
+            if T_ext is None:
+                T_ext = st.session_state.get("osrm_T")  # Fallback to static
+                using_traffic = False
+            else:
+                # T_by_hour is a dict, need to get the 9am (planning hour) matrix
+                T_by_hour_dict = st.session_state.get("osrm_T_by_hour", {})
+                planning_hour = st.session_state.get("planning_hour", 9)
+                if planning_hour in T_by_hour_dict:
+                    T_ext = T_by_hour_dict[planning_hour]
+                    using_traffic = True
+                else:
+                    T_ext = st.session_state.get("osrm_T")
+                    using_traffic = False
+
+            if D_ext is None or T_ext is None:
+                st.warning("⚠️ OSRM matrisleri bulunamadı. Tab 4'te hesaplayın.")
+            else:
+                if using_traffic:
+                    st.info("✅ Trafikli Süre Matrisi (Trafikli Süre Matrisleri) kullanılıyor")
+                else:
+                    st.info("ℹ️ Statik Süre Matrisi (OSRM) kullanılıyor")
+
+                # Build demand array with proper bounds checking
+                n_nodes = len(D_ext)
+                demand_ext = np.zeros(n_nodes)
+                
+                for node_id, desi in metadata_ext['demands'].items():
+                    if isinstance(node_id, (int, np.integer)) and 0 <= node_id < n_nodes:
+                        demand_ext[node_id] = desi
+
+                # Build service times using ürün lookup with bounds checking
+                service_ext = np.zeros(n_nodes)
+                product_service_map = st.session_state.get("product_service_map", {})
+                if product_service_map is None:
+                    product_service_map = {}
+
+                for node_id in metadata_ext['coords'].keys():
+                    if isinstance(node_id, (int, np.integer)) and 0 <= node_id < n_nodes:
+                        product = metadata_ext['products'].get(node_id, "Unknown")
+                        # Normalize product name before lookup (same as when service map was built)
+                        product_normalized = normalize_tr(product)
+                        service_ext[node_id] = product_service_map.get(product_normalized, 5)  # Default 5 min
+
+                # Detailed service time debugging
+                st.write("### 🔍 DETAYLÍ SERVIS SÜRESİ ANALİZİ")
+
+                col1, col2, col3 = st.columns(3)
+
+                with col1:
+                    st.write(f"**Ürün Haritasındaki Ürünler:**")
+                    if product_service_map:
+                        for prod, svc in sorted(product_service_map.items())[:10]:
+                            st.write(f"  • {prod}: {svc} dk")
+                    else:
+                        st.write("  ⚠️ HAİTA BOŞ!")
+
+                with col2:
+                    st.write(f"**Excel'deki Ürünler:**")
+                    excel_products = set(metadata_ext['products'].values())
+                    for prod in sorted(excel_products)[:10]:
+                        st.write(f"  • {prod}")
+                    if len(excel_products) > 10:
+                        st.write(f"  ... + {len(excel_products)-10} daha")
+
+                with col3:
+                    st.write(f"**Eşleşme Durumu (NORMALIZE EDİLMİŞ):**")
+                    # Normalize products for comparison
+                    excel_normalized = set(normalize_tr(p) for p in metadata_ext['products'].values())
+                    matching = excel_normalized & set(product_service_map.keys())
+                    not_matching = excel_normalized - set(product_service_map.keys())
+                    st.write(f"  ✅ Eşleşen: {len(matching)}")
+                    st.write(f"  ❌ Eşleşmeyen: {len(not_matching)}")
+                    if not_matching:
+                        st.write(f"  Örnekler: {', '.join(list(not_matching)[:3])}")
+
+                # Debug: Show service times being used
+                st.write("### 🔍 DEBUG: Servis Süreleri Kontrolü")
+                col_dbg1, col_dbg2 = st.columns(2)
+                with col_dbg1:
+                    st.write(f"**Ürün Servis Haritası:**")
+                    if product_service_map:
+                        for prod, svc in list(product_service_map.items())[:5]:
+                            st.write(f"  • {prod}: {svc} dk")
+                    else:
+                        st.write("  ⚠️ Boş! 5 dk varsayılan kullanılıyor")
+                with col_dbg2:
+                    st.write(f"**Servis Süreleri: Min={service_ext.min():.0f} dk, Max={service_ext.max():.0f} dk, Ort={service_ext.mean():.0f} dk")
+                
+                # Filter routes to only include valid node indices
+                valid_routes_external = []
+                for route in routes_external:
+                    valid_route = [n for n in route if isinstance(n, (int, np.integer)) and 0 <= n < n_nodes]
+                    if valid_route:
+                        valid_routes_external.append(valid_route)
+
+                if not valid_routes_external:
+                    st.error("❌ Excel dosyasında geçerli sipariş bulunamadı.")
+                else:
+                    # Get system constraints
+                    battery_cap = float(data.get("battery_capacity", 100.0))
+                    vehicle_cap = float(data.get("vehicle_cap_desi", 4500))
+                    max_shift = 540
+
+                    # Analyze solution
+                    analysis_ext = analyze_solution(
+                        valid_routes_external,
+                        D_ext, T_ext,
+                        demand_ext,
+                        service_ext,
+                        battery_capacity=battery_cap,
+                        vehicle_capacity=vehicle_cap,
+                        max_shift_duration=max_shift,
+                        depot=0
+                    )
+
+                    # Display metrics
+                    st.markdown("### 📊 Çözüm Analizi")
+                    
+                    col_left, col_right = st.columns(2)
+                    with col_left:
+                        st.metric("Araç Sayısı", analysis_ext['total_vehicles'])
+                        st.metric("Toplam Mesafe", f"{analysis_ext['total_distance_km']:.1f} km")
+                        st.metric("Toplam Yük", f"{analysis_ext['total_load_desi']:.0f} desi")
+                    
+                    with col_right:
+                        st.metric("Toplam Zaman", f"{analysis_ext['total_time_min']:.0f} dk")
+                        st.metric("Toplam Enerji", f"{analysis_ext['total_energy_kwh']:.1f} kWh")
+                        st.metric("Kısıt İhlalleri", len(analysis_ext['violations']))
+
+                    # Show friendly violation messages
+                    if analysis_ext['violations']:
+                        st.warning("⚠️ Aşağıdaki araçlar kısıtlara uymuyor (bilgilendirme amaçlı):")
+                        
+                        for v in analysis_ext['violations']:
+                            vehicle_id = v['vehicle']
+                            plate = metadata_ext['vehicles'][vehicle_id] if vehicle_id < len(metadata_ext['vehicles']) else f"V{vehicle_id}"
+                            
+                            if v['type'] == 'time':
+                                st.write(f"🚚 Araç {plate}: Servis süresine uymuyor ({v['value']:.0f} dk > {v['limit']:.0f} dk, fazla: {v['excess']:.0f} dk)")
+                            elif v['type'] == 'capacity':
+                                st.write(f"🚚 Araç {plate}: Yük kısıtına uymuyor ({v['value']:.0f} desi > {v['limit']:.0f} desi, fazla: {v['excess']:.0f} desi)")
+                            elif v['type'] == 'energy':
+                                st.write(f"🚚 Araç {plate}: Enerji kısıtına uymuyor ({v['value']:.1f} kWh > {v['limit']:.1f} kWh, fazla: {v['excess']:.1f} kWh)")
+                    else:
+                        st.success("✅ Tüm araçlar kısıtlara uyuyor!")
+
+                    # Per-vehicle details
+                    st.markdown("### 🚚 Araç Detayları")
+                    for r in analysis_ext['routes']:
+                        plate = metadata_ext['vehicles'][r['vehicle_id']] if r['vehicle_id'] < len(metadata_ext['vehicles']) else f"V{r['vehicle_id']}"
+                        
+                        with st.expander(f"🚚 {plate} - {r['num_stops']} durak"):
+                            col1, col2, col3, col4 = st.columns(4)
+                            col1.metric("Mesafe", f"{r['distance_km']:.1f} km")
+                            col2.metric("Zaman", f"{r['time_min']:.0f} dk")
+                            col3.metric("Yük", f"{r['load_desi']:.0f} desi")
+                            col4.metric("Enerji", f"{r['energy_kwh']:.1f} kWh")
+                            
+                            if r['violations']:
+                                st.warning("Kısıt İhlalleri:")
+                                for viol in r['violations']:
+                                    st.write(f"  • {viol['type'].upper()}: {viol['value']:.1f} > {viol['limit']:.1f}")
+
+                    # Compare with internal solvers
+                    st.markdown("### 📈 İç Çözümler ile Karşılaştırma")
+
+                    comparison_data = {
+                        "Metrik": ["Araç Sayısı", "Toplam Mesafe (km)", "Toplam Zaman (dk)", "Toplam Yük (desi)", "Toplam Enerji (kWh)"],
+                        "Dış Çözüm": [
+                            analysis_ext['total_vehicles'],
+                            f"{analysis_ext['total_distance_km']:.1f}",
+                            f"{analysis_ext['total_time_min']:.0f}",
+                            f"{analysis_ext['total_load_desi']:.0f}",
+                            f"{analysis_ext['total_energy_kwh']:.1f}",
+                        ]
+                    }
+
+                    if "tab6_electric_routes" in st.session_state and compare_mode in ["Elektrikli", "Her İkisi"]:
+                        elec_routes = st.session_state.get("tab6_electric_routes", [])
+                        elec_analysis = analyze_solution(elec_routes, D_ext, T_ext, demand_ext, service_ext, battery_cap, vehicle_cap, max_shift, 0)
+                        comparison_data["Elektrikli Tabu"] = [
+                            elec_analysis['total_vehicles'],
+                            f"{elec_analysis['total_distance_km']:.1f}",
+                            f"{elec_analysis['total_time_min']:.0f}",
+                            f"{elec_analysis['total_load_desi']:.0f}",
+                            f"{elec_analysis['total_energy_kwh']:.1f}",
+                        ]
+
+                    if "tab9_gasoline_routes" in st.session_state and compare_mode in ["Benzinli", "Her İkisi"]:
+                        gas_routes = st.session_state.get("tab9_gasoline_routes", [])
+                        gas_analysis = analyze_solution(gas_routes, D_ext, T_ext, demand_ext, service_ext, battery_cap, vehicle_cap, max_shift, 0)
+                        comparison_data["Benzinli Tabu"] = [
+                            gas_analysis['total_vehicles'],
+                            f"{gas_analysis['total_distance_km']:.1f}",
+                            f"{gas_analysis['total_time_min']:.0f}",
+                            f"{gas_analysis['total_load_desi']:.0f}",
+                            f"{gas_analysis['total_energy_kwh']:.1f}",
+                        ]
+
+                    comparison_df = pd.DataFrame(comparison_data)
+                    st.dataframe(comparison_df, use_container_width=True)
+
+                    # Visualize routes
+                    st.markdown("### 🗺️ Rota Görselleştirmesi")
+
+                    df_viz = df_external.copy()
+                    df_viz['vehicle'] = df_viz['Plaka'].apply(lambda x: metadata_ext['vehicles'].index(x) if x in metadata_ext['vehicles'] else 0)
+
+                    osrm_client_ext = OSRMClient()
+
+                    try:
+                        map_data_ext = {
+                            "distance_km": D_ext,
+                            "time_min": T_ext,
+                            "demand_desi": demand_ext,
+                            "service_min": service_ext,
+                            "num_vehicles": len(valid_routes_external),
+                            "depot": 0,
+                            "vehicle_cap_desi": vehicle_cap,
+                            "battery_capacity": battery_cap,
+                        }
+
+                        m_external = visualize_routes_osrm(
+                            depot_lat=DEPOT_LAT,
+                            depot_lon=DEPOT_LON,
+                            df_orders=df_viz,
+                            data=map_data_ext,
+                            routing=None,
+                            manager=None,
+                            solution={"routes": valid_routes_external},
+                            time_dim=None,
+                            energy_dim=None,
+                            osrm_client=osrm_client_ext,
+                            route_labels=[f"{metadata_ext['vehicles'][i] if i < len(metadata_ext['vehicles']) else f'V{i}'}" for i in range(len(valid_routes_external))],
+                        )
+
+                        render_folium_safe(m_external, width=800, height=600, key="tab11_external_map")
+
+                    except Exception as e:
+                        st.error(f"❌ Harita oluşturulurken hata: {str(e)}")
+
+        except Exception as e:
+            st.error(f"❌ Dosya işlenirken hata: {str(e)}")

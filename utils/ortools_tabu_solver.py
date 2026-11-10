@@ -2,6 +2,7 @@
 
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 import numpy as np
+from utils.data_builder import ENERGY_A, ENERGY_B
 
 # Workday: 09:00–18:00
 WORK_START_MIN = 9 * 60
@@ -14,7 +15,8 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
 
     This solver enforces:
     - Pickup model (load starts at 0 and increases with each visit)
-    - Energy constraint (formula proxy): 0.436 * distance + 0.002 * from-node desi
+    - Energy MINIMIZATION: ENERGY_A * distance + ENERGY_B * from-node-load (kWh)
+    - Energy constraint: total energy cannot exceed battery capacity
     - Normal time + service time constraints
     """
 
@@ -48,7 +50,6 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
         return int(dist_m[i, j])
 
     transit_dist = routing.RegisterTransitCallback(distance_cb)
-    routing.SetArcCostEvaluatorOfAllVehicles(transit_dist)
 
     # ----------------------------------------
     # TIME DIMENSION
@@ -66,7 +67,7 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
 
     routing.AddDimension(
         transit_time,
-        0,  # no slack
+        int(WORK_END_MIN - WORK_START_MIN),  # slack allows depot revisits for multi-trip
         int(WORK_END_MIN - WORK_START_MIN),
         True,  # force start at 0
         "Time",
@@ -94,18 +95,35 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
 
     routing.AddDimensionWithVehicleCapacity(
         demand_idx,
-        0,  # no slack
+        int(data["vehicle_cap_desi"]),  # slack allows unloading at depot for multi-trip
         [int(data["vehicle_cap_desi"])] * data["num_vehicles"],
         True,  # vehicle starts empty
         "Capacity",
     )
     capacity_dim = routing.GetDimensionOrDie("Capacity")
 
+    # Allow capacity to reset at depot (unloading for multi-trip)
+    for v in range(data["num_vehicles"]):
+        depot_idx = routing.Start(v)
+        capacity_dim.SlackVar(depot_idx).SetValue(0)
+
     # ----------------------------------------
-    # ENERGY DIMENSION (distance-only model)
+    # ENERGY COST EVALUATOR (minimize energy, not distance)
     # ----------------------------------------
-    BASE_KWH_PER_KM = 0.436
-    LOAD_TERM = 0.002
+    def energy_cost_cb(i_idx, j_idx):
+        i = manager.IndexToNode(i_idx)
+        j = manager.IndexToNode(j_idx)
+        d_km = float(data["distance_km"][i, j])
+        from_node_desi = float(demands[i]) if i != data["depot"] else 0.0
+        e_kwh = ENERGY_A * d_km + ENERGY_B * from_node_desi
+        return int(round(e_kwh * 1000))  # scale to milli-kWh for precision
+
+    transit_energy_cost = routing.RegisterTransitCallback(energy_cost_cb)
+    routing.SetArcCostEvaluatorOfAllVehicles(transit_energy_cost)  # Minimize ENERGY, not distance!
+
+    # ----------------------------------------
+    # ENERGY DIMENSION (distance + load model)
+    # ----------------------------------------
     battery_capacity = float(
         data.get("battery_capacity", data.get("battery_kwh", 100.0))
     )
@@ -117,19 +135,24 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
         j = manager.IndexToNode(j_idx)
         d_km = float(data["distance_km"][i, j])
         from_node_desi = float(demands[i]) if i != data["depot"] else 0.0
-        e_kwh = BASE_KWH_PER_KM * d_km + LOAD_TERM * from_node_desi
+        e_kwh = ENERGY_A * d_km + ENERGY_B * from_node_desi
         return int(round(e_kwh))
 
     energy_transit = routing.RegisterTransitCallback(energy_cb)
 
     routing.AddDimension(
         energy_transit,
-        0,
+        int(round(usable_battery)),  # slack allows recharge at depot for multi-trip
         int(round(usable_battery)),  # usable battery after reserve policy
         True,  # starts with 0 energy consumed
         "Energy",
     )
     energy_dim = routing.GetDimensionOrDie("Energy")
+
+    # Allow energy to reset at depot (recharging for multi-trip)
+    for v in range(data["num_vehicles"]):
+        depot_idx = routing.Start(v)
+        energy_dim.SlackVar(depot_idx).SetValue(0)
 
     # ----------------------------------------
     # Search parameters
@@ -215,11 +238,11 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
                 total_travel += leg_t
                 total_service += service_t
 
-                # Reporting formula: 0.436 * distance + 0.002 * load_before_leg (kWh)
+                # Reporting formula: uses ENERGY_A * distance + ENERGY_B * load_before_leg (kWh)
                 # load_before_leg = cumulative load at PREVIOUS node (after pickup there)
                 # For pickup model: load accumulates as we visit customers
                 load_before_leg = solution.Value(capacity_dim.CumulVar(prev_idx))
-                en_used = 0.436 * leg_d + 0.002 * load_before_leg
+                en_used = ENERGY_A * leg_d + ENERGY_B * load_before_leg
                 total_energy += en_used
 
                 log(
@@ -244,7 +267,7 @@ def solve_with_ortools_tabu(data, time_limit_s: int = 10, seed: int = 42):
         avg_speed = (leg_d / (leg_t / 60.0)) if leg_t > 0 else 0.0
 
         load_before_leg = solution.Value(capacity_dim.CumulVar(prev_idx))
-        en_used = 0.436 * leg_d + 0.002 * load_before_leg
+        en_used = ENERGY_A * leg_d + ENERGY_B * load_before_leg
 
         total_dist += leg_d
         total_travel += leg_t
