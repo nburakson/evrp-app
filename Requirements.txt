@@ -13,3 +13,4 @@ python-dateutil
 python-dotenv
 scipy
 openai
+pyvrp

@@ -1,6 +1,7 @@
 import random
 import numpy as np
 from copy import deepcopy
+from utils.data_builder import ENERGY_A, ENERGY_B
 
 # ============================================================
 # ⏱️ WORKDAY CONSTANTS
@@ -17,11 +18,11 @@ MAX_ROUTE_MIN = WORK_END_MIN - WORK_START_MIN  # 540
 def leg_energy_kwh(d_km: float, load_before: float) -> float:
     """
     Energy model (kWh) - DISTANCE + LOAD:
-      E = 0.436 * d_km + 0.002 * load_before
+      E = ENERGY_A * d_km + ENERGY_B * load_before
 
     Returns energy consumption in kWh.
     """
-    return 0.436 * float(d_km) + 0.002 * float(load_before)
+    return ENERGY_A * float(d_km) + ENERGY_B * float(load_before)
 
 
 def leg_energy_kwh_node_proxy(d_km: float, from_node_desi: float) -> float:
@@ -29,7 +30,7 @@ def leg_energy_kwh_node_proxy(d_km: float, from_node_desi: float) -> float:
     Tabu-compatible proxy for formula-based energy.
     Uses known from-node desi term so both Tabu and GA can enforce the same model.
     """
-    return 0.436 * float(d_km) + 0.002 * float(from_node_desi)
+    return ENERGY_A * float(d_km) + ENERGY_B * float(from_node_desi)
 
 
 def _base_energy_per_km(data) -> float:

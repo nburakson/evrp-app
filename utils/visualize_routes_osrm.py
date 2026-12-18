@@ -5,6 +5,8 @@ import numpy as np
 import matplotlib.colors as mcolors
 from folium.plugins import BeautifyIcon
 
+from utils.map_tiles import get_carto_tile_config
+
 
 def visualize_routes_osrm(
     depot_lat,
@@ -19,6 +21,9 @@ def visualize_routes_osrm(
     osrm_client,
     weekday=None,
     route_labels=None,
+    fuel_mode=False,
+    fuel_liters_per_100km=0.0,
+    fuel_tank_liters=0.0,
 ):
     """
     Visualize EVRP routes (OR-Tools or GA) using OSRM polylines.
@@ -45,12 +50,25 @@ def visualize_routes_osrm(
     depot = data["depot"]
     # Battery capacity in kWh
     battery_capacity_kwh = float(data.get("battery_capacity", 100.0))  # Default 100 kWh
+    fuel_liters_per_km = float(fuel_liters_per_100km) / 100.0
+    resource_capacity = float(fuel_tank_liters if fuel_mode else battery_capacity_kwh)
+
+    def resource_metrics(distance_km, load_before_leg):
+        if fuel_mode:
+            amount = distance_km * fuel_liters_per_km
+            return amount, (amount / resource_capacity * 100.0) if resource_capacity > 0 else 0.0
+        amount = 0.436 * distance_km + 0.002 * load_before_leg
+        return amount, (amount / resource_capacity * 100.0) if resource_capacity > 0 else 0.0
+
+    resource_name = "Benzin" if fuel_mode else "Enerji"
+    resource_unit = "lt" if fuel_mode else "kWh"
     # ============================================================
     # CREATE MAP
     # ============================================================
     center_lat = float(np.mean([depot_lat] + df_orders["Enlem"].tolist()))
     center_lon = float(np.mean([depot_lon] + df_orders["Boylam"].tolist()))
-    m = folium.Map(location=[center_lat, center_lon], zoom_start=11, tiles="cartodbpositron")
+    carto_tiles, carto_attr = get_carto_tile_config()
+    m = folium.Map(location=[center_lat, center_lon], zoom_start=11, tiles=carto_tiles, attr=carto_attr)
     
     # Add weekday label if provided
     if weekday is not None:
@@ -155,7 +173,7 @@ def visualize_routes_osrm(
         prev_node = depot
         t_now = 0.0
         cum_load = 0.0
-        remaining_batt = battery_capacity_kwh  # Start with full battery in kWh
+        remaining_resource = resource_capacity
 
         for node in route:
             # Allow explicit depot visits inside a route (useful for multi-trip visualization)
@@ -171,12 +189,11 @@ def visualize_routes_osrm(
                 travel_min = get_leg_time(prev_node, depot, t_now)
                 t_now = t_now + travel_min
 
-                energy_kwh = 0.436 * d_km + 0.002 * load_before_leg
-                energy_pct = (energy_kwh / battery_capacity_kwh) * 100.0
+                resource_amount, resource_pct = resource_metrics(d_km, load_before_leg)
 
-                remaining_batt -= energy_kwh
-                if remaining_batt < 0:
-                    remaining_batt = 0.0
+                remaining_resource -= resource_amount
+                if remaining_resource < 0:
+                    remaining_resource = 0.0
 
                 avg_speed_kmh = (d_km / travel_min * 60) if travel_min > 0 else 0
 
@@ -195,7 +212,7 @@ def visualize_routes_osrm(
                             f"<b>OSRM Süre:</b> {osrm_time:.1f} dk<br>"
                             f"<b>Trafikli Süre:</b> {travel_min:.1f} dk<br>"
                             f"<b>Taşınan Yük:</b> {cum_load:.0f} desi<br>"
-                            f"<b>Enerji:</b> {energy_kwh:.3f} kWh ({energy_pct:.1f}%)"
+                            f"<b>{resource_name}:</b> {resource_amount:.3f} {resource_unit} ({resource_pct:.1f}%)"
                         ),
                     ).add_to(m)
 
@@ -244,12 +261,13 @@ def visualize_routes_osrm(
             # ENERGY MODEL (kWh, then convert to %)
             # Formula: 0.436 * distance + 0.002 * load_before
             # -----------------------
-            energy_kwh = 0.436 * d_km + 0.002 * load_before_leg
-            energy_pct = (energy_kwh / battery_capacity_kwh) * 100.0  # Convert to percentage
+            resource_amount, resource_pct = resource_metrics(d_km, load_before_leg)
 
-            batt_before_pct = (remaining_batt / battery_capacity_kwh) * 100.0
-            remaining_batt -= energy_kwh  # Subtract kWh
-            batt_after_pct = (remaining_batt / battery_capacity_kwh) * 100.0
+            resource_before_pct = (remaining_resource / resource_capacity * 100.0) if resource_capacity > 0 else 0.0
+            remaining_resource -= resource_amount
+            if remaining_resource < 0:
+                remaining_resource = 0.0
+            resource_after_pct = (remaining_resource / resource_capacity * 100.0) if resource_capacity > 0 else 0.0
             
             # Calculate average speed (km/h)
             avg_speed_kmh = (d_km / travel_min * 60) if travel_min > 0 else 0
@@ -276,7 +294,7 @@ def visualize_routes_osrm(
                     f"<b>Varış Saati:</b> {arr_time_str}<br>"
                     f"<b>Servis Süresi:</b> {service:.1f} dk<br>"
                     f"<b>Çıkış Saati:</b> {dep_time_str}<br>"
-                    f"<b>Kalan Batarya:</b> {batt_after_pct:.1f}%<br>"
+                    f"<b>Kalan {resource_name}:</b> {resource_after_pct:.1f}%<br>"
                     f"<b>Alınan Yük:</b> {picked_load:.0f} desi<br>"
                     f"<b>Toplam Yük:</b> {cum_load:.0f} desi"
                 ),
@@ -318,7 +336,7 @@ def visualize_routes_osrm(
                         f"<b>OSRM Süre:</b> {osrm_time:.1f} dk<br>"
                         f"<b>Trafikli Süre:</b> {traffic_time_display:.1f} dk<br>"
                         f"<b>Taşınan Yük:</b> {cum_load:.0f} desi<br>"
-                        f"<b>Enerji:</b> {energy_kwh:.3f} kWh ({energy_pct:.1f}%)"
+                        f"<b>{resource_name}:</b> {resource_amount:.3f} {resource_unit} ({resource_pct:.1f}%)"
                     )
                 ).add_to(m)
 
@@ -337,8 +355,7 @@ def visualize_routes_osrm(
 
             avg_speed_kmh = (d_km / traffic_time_return * 60) if traffic_time_return > 0 else 0
 
-            energy_kwh = 0.436 * d_km + 0.002 * load_before_leg
-            energy_pct = (energy_kwh / battery_capacity_kwh) * 100.0
+            resource_amount, resource_pct = resource_metrics(d_km, load_before_leg)
 
             seg = osrm_client.route(coords[prev_node], coords[depot])
             if seg:
@@ -355,7 +372,7 @@ def visualize_routes_osrm(
                         f"<b>OSRM Süre:</b> {osrm_time:.1f} dk<br>"
                         f"<b>Trafikli Süre:</b> {traffic_time_return:.1f} dk<br>"
                         f"<b>Taşınan Yük:</b> {cum_load:.0f} desi<br>"
-                        f"<b>Enerji:</b> {energy_kwh:.3f} kWh ({energy_pct:.1f}%)"
+                        f"<b>{resource_name}:</b> {resource_amount:.3f} {resource_unit} ({resource_pct:.1f}%)"
                     )
                 ).add_to(m)
 
