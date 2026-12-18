@@ -340,52 +340,25 @@ def split_product_list(product_list_text) -> list[str]:
     ]
 
 
+ORDER_SERVICE_TIME_MIN = 15.0
+
+
 def calculate_service_minutes_from_products(
     product_list_text,
     product_service_map,
     discount_per_extra_product: float = 0.05,
 ):
-    """Calculate service time based on products with group discount.
-    
-    Logic:
-    1. Get service time for each product
-    2. If only 1 product: use full service time (no discount)
-    3. If multiple products:
-       - Calculate original sum (no discount)
-       - Calculate discounted sum (each time * 0.05)
-       - If discounted sum < 50% of original: use 50% of original
-       - Otherwise: use discounted sum
+    """Every order gets a fixed service time, regardless of its products.
+
+    Product-based lookup/discount logic was replaced with a flat
+    ORDER_SERVICE_TIME_MIN per order so internal and external solutions
+    are compared on equal footing.
     """
     raw_items = split_product_list(product_list_text)
     if not raw_items:
         return 0.0, []
 
-    individual_times = []
-    unknown_products = []
-
-    for item in raw_items:
-        key = normalize_tr(item)
-        if key in product_service_map:
-            individual_times.append(float(product_service_map[key]))
-        else:
-            unknown_products.append(item)
-            individual_times.append(0.0)
-
-    if not individual_times or sum(individual_times) == 0:
-        return 0.0, unknown_products
-
-    # If only 1 product, return full service time (no discount)
-    if len(individual_times) == 1:
-        return round(individual_times[0], 2), unknown_products
-
-    # Multiple products: apply discount logic
-    original_sum = sum(individual_times)
-    discounted_sum = sum(t * discount_per_extra_product for t in individual_times)
-    minimum_sum = original_sum * 0.5
-
-    final_time = max(discounted_sum, minimum_sum)
-
-    return round(final_time, 2), unknown_products
+    return ORDER_SERVICE_TIME_MIN, []
 
 
 def merge_orders_by_coordinates(df_orders: pd.DataFrame, product_service_map=None):
@@ -425,16 +398,11 @@ def merge_orders_by_coordinates(df_orders: pd.DataFrame, product_service_map=Non
 
             merged_row["Ürün"] = ", ".join(merged_products)
 
-            if product_service_map is not None:
-                service_minutes, unknown = calculate_service_minutes_from_products(
-                    merged_row["Ürün"],
-                    product_service_map,
-                )
-                merged_row["Servis Süresi (dk)"] = service_minutes
-                unknown_products.update(unknown)
+            # Flat ORDER_SERVICE_TIME_MIN per original order, summed for merged stops.
+            merged_row["Servis Süresi (dk)"] = ORDER_SERVICE_TIME_MIN * len(group)
 
         elif "Servis Süresi (dk)" in group.columns:
-            merged_row["Servis Süresi (dk)"] = round(sum_numeric(group["Servis Süresi (dk)"]), 2)
+            merged_row["Servis Süresi (dk)"] = ORDER_SERVICE_TIME_MIN * len(group)
 
         grouped_rows.append(merged_row)
 
@@ -1966,6 +1934,10 @@ with tab2:
 
     # -------- Excel Upload --------
     st.subheader("📤 Excel'den Servis Süresi Ekle")
+    st.info(
+        f"ℹ️ Her sipariş için sabit {ORDER_SERVICE_TIME_MIN:.0f} dk servis süresi kullanılıyor. "
+        "Bu yükleme artık hesaplamayı etkilemez, yalnızca bilgi amaçlıdır."
+    )
 
     service_time_file = st.file_uploader(
         "Ürün Servis Süresi Excel dosyasını yükle (Ürün, Servis Süresi sütunları gerekli)",
@@ -2090,7 +2062,7 @@ with tab2:
         h[3].markdown("**Enlem**")
         h[4].markdown("**Boylam**")
         h[5].markdown("**Desi**")
-        h[6].markdown("**Servis (dk)**")
+        h[6].markdown(f"**Servis (dk): {ORDER_SERVICE_TIME_MIN:.0f} (sabit)**")
 
         for i, row in df_hist.iterrows():
             cols = st.columns([0.6, 2.8, 2.2, 1.4, 1.4, 1.3, 1.7])
@@ -2100,7 +2072,7 @@ with tab2:
             cols[3].write(round(row["Enlem"], 5))
             cols[4].write(round(row["Boylam"], 5))
             cols[5].text_input("", key=f"desi_{i}", placeholder="örn: 500")
-            cols[6].text_input("", key=f"svc_{i}", placeholder="örn: 30")
+            cols[6].write(f"{ORDER_SERVICE_TIME_MIN:.0f} dk")
 
             if chk:
                 selected.append(i)
@@ -2128,7 +2100,7 @@ with tab2:
                         "Enlem": row["Enlem"],
                         "Boylam": row["Boylam"],
                         "Desi": parse_int(f"desi_{idx}"),
-                        "Servis Süresi (dk)": parse_int(f"svc_{idx}"),
+                        "Servis Süresi (dk)": ORDER_SERVICE_TIME_MIN,
                     }
                 )
 
@@ -5218,10 +5190,18 @@ with tab11:
                 analyze_solution,
             )
 
-            # Parse routes
-            routes_external, metadata_ext = parse_excel_solution(df_external)
+            # Parse routes — match by (enlem, boylam) against the internally
+            # loaded orders so external ids don't need to match our OrderIDs.
+            internal_orders_df = st.session_state.get("orders_df")
+            routes_external, metadata_ext = parse_excel_solution(df_external, orders_df=internal_orders_df)
 
             st.success(f"✅ {len(routes_external)} araç ile {len(df_external)} sipariş yüklendi")
+
+            if metadata_ext.get('unmatched'):
+                st.warning(
+                    f"⚠️ {len(metadata_ext['unmatched'])} sipariş, enlem/boylam ile iç sipariş listesiyle "
+                    f"eşleştirilemedi ve analiz dışı bırakıldı (id'ler: {metadata_ext['unmatched'][:10]})."
+                )
 
 # Replace the OSRM matrix selection in Tab 11
 
@@ -5259,64 +5239,15 @@ with tab11:
                     if isinstance(node_id, (int, np.integer)) and 0 <= node_id < n_nodes:
                         demand_ext[node_id] = desi
 
-                # Build service times using ürün lookup with bounds checking
+                # Flat ORDER_SERVICE_TIME_MIN per order, same as internal solutions.
                 service_ext = np.zeros(n_nodes)
-                product_service_map = st.session_state.get("product_service_map", {})
-                if product_service_map is None:
-                    product_service_map = {}
 
                 for node_id in metadata_ext['coords'].keys():
                     if isinstance(node_id, (int, np.integer)) and 0 <= node_id < n_nodes:
-                        product = metadata_ext['products'].get(node_id, "Unknown")
-                        # Normalize product name before lookup (same as when service map was built)
-                        product_normalized = normalize_tr(product)
-                        service_ext[node_id] = product_service_map.get(product_normalized, 5)  # Default 5 min
+                        service_ext[node_id] = ORDER_SERVICE_TIME_MIN
 
-                # Detailed service time debugging
-                st.write("### 🔍 DETAYLÍ SERVIS SÜRESİ ANALİZİ")
+                st.info(f"ℹ️ Her sipariş için sabit {ORDER_SERVICE_TIME_MIN:.0f} dk servis süresi kullanılıyor.")
 
-                col1, col2, col3 = st.columns(3)
-
-                with col1:
-                    st.write(f"**Ürün Haritasındaki Ürünler:**")
-                    if product_service_map:
-                        for prod, svc in sorted(product_service_map.items())[:10]:
-                            st.write(f"  • {prod}: {svc} dk")
-                    else:
-                        st.write("  ⚠️ HAİTA BOŞ!")
-
-                with col2:
-                    st.write(f"**Excel'deki Ürünler:**")
-                    excel_products = set(metadata_ext['products'].values())
-                    for prod in sorted(excel_products)[:10]:
-                        st.write(f"  • {prod}")
-                    if len(excel_products) > 10:
-                        st.write(f"  ... + {len(excel_products)-10} daha")
-
-                with col3:
-                    st.write(f"**Eşleşme Durumu (NORMALIZE EDİLMİŞ):**")
-                    # Normalize products for comparison
-                    excel_normalized = set(normalize_tr(p) for p in metadata_ext['products'].values())
-                    matching = excel_normalized & set(product_service_map.keys())
-                    not_matching = excel_normalized - set(product_service_map.keys())
-                    st.write(f"  ✅ Eşleşen: {len(matching)}")
-                    st.write(f"  ❌ Eşleşmeyen: {len(not_matching)}")
-                    if not_matching:
-                        st.write(f"  Örnekler: {', '.join(list(not_matching)[:3])}")
-
-                # Debug: Show service times being used
-                st.write("### 🔍 DEBUG: Servis Süreleri Kontrolü")
-                col_dbg1, col_dbg2 = st.columns(2)
-                with col_dbg1:
-                    st.write(f"**Ürün Servis Haritası:**")
-                    if product_service_map:
-                        for prod, svc in list(product_service_map.items())[:5]:
-                            st.write(f"  • {prod}: {svc} dk")
-                    else:
-                        st.write("  ⚠️ Boş! 5 dk varsayılan kullanılıyor")
-                with col_dbg2:
-                    st.write(f"**Servis Süreleri: Min={service_ext.min():.0f} dk, Max={service_ext.max():.0f} dk, Ort={service_ext.mean():.0f} dk")
-                
                 # Filter routes to only include valid node indices
                 valid_routes_external = []
                 for route in routes_external:
@@ -5395,6 +5326,68 @@ with tab11:
                     # Compare with internal solvers
                     st.markdown("### 📈 İç Çözümler ile Karşılaştırma")
 
+                    # ---- Collect electric (EV) solutions (same sources as 🔟 sekmesi) ----
+                    electric_solutions_ext = {}
+                    ext_tabu_result = st.session_state.get("tabu_result")
+                    if ext_tabu_result and ext_tabu_result.get("solution") is not None:
+                        ext_data = st.session_state.get("ortools_data") or {}
+                        if ext_data.get("num_vehicles"):
+                            extracted = extract_routes_from_ortools_result(
+                                ext_tabu_result, int(ext_data["num_vehicles"]), 0
+                            )
+                            if extracted:
+                                electric_solutions_ext["Tabu"] = extracted
+
+                    ext_ga_routes = st.session_state.get("ga_best_routes")
+                    if ext_ga_routes:
+                        electric_solutions_ext["GA"] = ext_ga_routes
+
+                    ext_alns_routes = st.session_state.get("alns_routes")
+                    if ext_alns_routes:
+                        electric_solutions_ext["ALNS"] = ext_alns_routes
+
+                    ext_tab8_assignments = st.session_state.get("tab8_assignments") or {}
+                    for src_name, opt_map in ext_tab8_assignments.items():
+                        for opt_name, assignments in opt_map.items():
+                            combined = combined_routes_from_assignments(assignments, 0)
+                            if combined:
+                                electric_solutions_ext[f"{src_name} → {opt_name} (Çoklu Tur)"] = combined
+
+                    ext_mt_assignments = st.session_state.get("multitrip_assignments")
+                    if ext_mt_assignments:
+                        ext_mt_mode = st.session_state.get("multitrip_mode", "job_reassignment")
+                        ext_mt_base = st.session_state.get("multitrip_base_solution", "")
+                        mt_base_short = {
+                            "Tabu Search": "Tabu",
+                            "Genetic Algorithm": "GA",
+                            "ALNS": "ALNS",
+                        }.get(ext_mt_base, ext_mt_base or "Elektrikli")
+                        mt_combined = combined_routes_from_assignments(ext_mt_assignments, 0, mode=ext_mt_mode)
+                        if mt_combined:
+                            electric_solutions_ext[f"{mt_base_short} Çoklu Tur"] = mt_combined
+
+                    # ---- Collect gasoline solutions (same sources as 🔟 sekmesi) ----
+                    gasoline_solutions_ext = {
+                        "GA": st.session_state.get("gas_ga_routes"),
+                        "Tabu (Basit)": (st.session_state.get("gas_tabu_result") or {}).get("routes"),
+                        "OR-Tools Tabu": (st.session_state.get("gas_ortools_tabu_result") or {}).get("routes"),
+                        "ALNS": (st.session_state.get("gas_alns_result") or {}).get("routes"),
+                    }
+                    ext_gas_mt_result = st.session_state.get("gas_multitrip_result")
+                    if ext_gas_mt_result and ext_gas_mt_result.get("routes"):
+                        ext_gas_mt_source = st.session_state.get("gas_multitrip_source")
+                        gas_mt_label = f"{ext_gas_mt_source} Çoklu Tur (Basit)" if ext_gas_mt_source else "Çoklu Tur (Basit)"
+                        gasoline_solutions_ext[gas_mt_label] = ext_gas_mt_result["routes"]
+
+                    ext_gas_mt2_assignments = st.session_state.get("gas_mt2_assignments")
+                    if ext_gas_mt2_assignments:
+                        ext_gas_mt2_source = st.session_state.get("gas_mt2_source")
+                        gas_mt2_combined = combined_routes_from_assignments(ext_gas_mt2_assignments, 0, mode="job_reassignment")
+                        if gas_mt2_combined:
+                            gas_mt2_label = f"{ext_gas_mt2_source} Çoklu Tur" if ext_gas_mt2_source else "Çoklu Tur (Görev Yeniden Atama)"
+                            gasoline_solutions_ext[gas_mt2_label] = gas_mt2_combined
+                    gasoline_solutions_ext = {name: r for name, r in gasoline_solutions_ext.items() if r}
+
                     comparison_data = {
                         "Metrik": ["Araç Sayısı", "Toplam Mesafe (km)", "Toplam Zaman (dk)", "Toplam Yük (desi)", "Toplam Enerji (kWh)"],
                         "Dış Çözüm": [
@@ -5406,27 +5399,43 @@ with tab11:
                         ]
                     }
 
-                    if "tab6_electric_routes" in st.session_state and compare_mode in ["Elektrikli", "Her İkisi"]:
-                        elec_routes = st.session_state.get("tab6_electric_routes", [])
-                        elec_analysis = analyze_solution(elec_routes, D_ext, T_ext, demand_ext, service_ext, battery_cap, vehicle_cap, max_shift, 0)
-                        comparison_data["Elektrikli Tabu"] = [
-                            elec_analysis['total_vehicles'],
-                            f"{elec_analysis['total_distance_km']:.1f}",
-                            f"{elec_analysis['total_time_min']:.0f}",
-                            f"{elec_analysis['total_load_desi']:.0f}",
-                            f"{elec_analysis['total_energy_kwh']:.1f}",
-                        ]
+                    if compare_mode in ["Elektrikli", "Her İkisi"]:
+                        if not electric_solutions_ext:
+                            st.info("ℹ️ Önce 7️⃣/8️⃣ sekmelerinde Tabu, GA veya ALNS ile elektrikli çözüm üretin.")
+                        else:
+                            selected_electric_ext = st.selectbox(
+                                "Karşılaştırılacak elektrikli çözüm",
+                                list(electric_solutions_ext),
+                                key="tab11_electric_solver",
+                            )
+                            elec_routes = electric_solutions_ext[selected_electric_ext]
+                            elec_analysis = analyze_solution(elec_routes, D_ext, T_ext, demand_ext, service_ext, battery_cap, vehicle_cap, max_shift, 0)
+                            comparison_data[f"Elektrikli — {selected_electric_ext}"] = [
+                                elec_analysis['total_vehicles'],
+                                f"{elec_analysis['total_distance_km']:.1f}",
+                                f"{elec_analysis['total_time_min']:.0f}",
+                                f"{elec_analysis['total_load_desi']:.0f}",
+                                f"{elec_analysis['total_energy_kwh']:.1f}",
+                            ]
 
-                    if "tab9_gasoline_routes" in st.session_state and compare_mode in ["Benzinli", "Her İkisi"]:
-                        gas_routes = st.session_state.get("tab9_gasoline_routes", [])
-                        gas_analysis = analyze_solution(gas_routes, D_ext, T_ext, demand_ext, service_ext, battery_cap, vehicle_cap, max_shift, 0)
-                        comparison_data["Benzinli Tabu"] = [
-                            gas_analysis['total_vehicles'],
-                            f"{gas_analysis['total_distance_km']:.1f}",
-                            f"{gas_analysis['total_time_min']:.0f}",
-                            f"{gas_analysis['total_load_desi']:.0f}",
-                            f"{gas_analysis['total_energy_kwh']:.1f}",
-                        ]
+                    if compare_mode in ["Benzinli", "Her İkisi"]:
+                        if not gasoline_solutions_ext:
+                            st.info("ℹ️ Önce 9️⃣ sekmesinde bir benzinli çözüm üretin.")
+                        else:
+                            selected_gasoline_ext = st.selectbox(
+                                "Karşılaştırılacak benzinli çözüm",
+                                list(gasoline_solutions_ext),
+                                key="tab11_gasoline_solver",
+                            )
+                            gas_routes = gasoline_solutions_ext[selected_gasoline_ext]
+                            gas_analysis = analyze_solution(gas_routes, D_ext, T_ext, demand_ext, service_ext, battery_cap, vehicle_cap, max_shift, 0)
+                            comparison_data[f"Benzinli — {selected_gasoline_ext}"] = [
+                                gas_analysis['total_vehicles'],
+                                f"{gas_analysis['total_distance_km']:.1f}",
+                                f"{gas_analysis['total_time_min']:.0f}",
+                                f"{gas_analysis['total_load_desi']:.0f}",
+                                f"{gas_analysis['total_energy_kwh']:.1f}",
+                            ]
 
                     comparison_df = pd.DataFrame(comparison_data)
                     st.dataframe(comparison_df, use_container_width=True)
@@ -5434,8 +5443,19 @@ with tab11:
                     # Visualize routes
                     st.markdown("### 🗺️ Rota Görselleştirmesi")
 
-                    df_viz = df_external.copy()
-                    df_viz['vehicle'] = df_viz['Plaka'].apply(lambda x: metadata_ext['vehicles'].index(x) if x in metadata_ext['vehicles'] else 0)
+                    if internal_orders_df is not None and not internal_orders_df.empty:
+                        # Node ids were matched to internal_orders_df's row
+                        # position, so df_orders here must be that same table —
+                        # visualize_routes_osrm looks up df_orders.iloc[node - 1].
+                        df_viz = internal_orders_df.copy()
+                    else:
+                        df_viz = df_external.copy()
+                        df_viz['OrderID'] = df_viz['id']  # Ensure OrderID column exists
+                        df_viz['Enlem'] = df_viz['enlem']  # Map lat column
+                        df_viz['Boylam'] = df_viz['boylam']  # Map lon column
+                        df_viz['Servis Süresi (dk)'] = df_viz['id'].apply(
+                            lambda node_id: float(service_ext[node_id]) if isinstance(node_id, (int, np.integer)) and 0 <= node_id < len(service_ext) else ORDER_SERVICE_TIME_MIN
+                        )
 
                     osrm_client_ext = OSRMClient()
 

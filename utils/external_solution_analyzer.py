@@ -10,19 +10,67 @@ from typing import List, Dict, Tuple, Any
 from utils.data_builder import ENERGY_A, ENERGY_B
 
 
-def parse_excel_solution(df: pd.DataFrame) -> Tuple[List[List[int]], Dict[str, Any]]:
+def _build_coord_index(orders_df: pd.DataFrame, decimals: int) -> Dict[Tuple[float, float], int]:
+    """Map rounded (lat, lon) -> 1-based node index, matching OSRM matrix build order."""
+    index = {}
+    for i, (_, row) in enumerate(orders_df.iterrows(), start=1):
+        key = (round(float(row["Enlem"]), decimals), round(float(row["Boylam"]), decimals))
+        index.setdefault(key, i)
+    return index
+
+
+def parse_excel_solution(
+    df: pd.DataFrame, orders_df: pd.DataFrame = None
+) -> Tuple[List[List[int]], Dict[str, Any]]:
     """
     Parse Excel file into routes grouped by vehicle plate (Plaka).
 
     Expected columns: id, Plaka, sıra, enlem, boylam, desi, ürün
 
+    If `orders_df` (the internally loaded order table the OSRM matrix was built
+    from) is given, each row is matched to its matrix node index by (enlem,
+    boylam) instead of trusting the file's own 'id' column — the external
+    solver's ids may not line up with our matrix indices even when it's the
+    same order set. Rows with no coordinate match are dropped and reported.
+
     Returns:
         routes: List of routes, where routes[v] = [node_id, node_id, ...]
-        metadata: Dict with vehicle plates, coordinates, demands
+        metadata: Dict with vehicle plates, coordinates, demands, and any
+                  'unmatched' rows (only present when orders_df is given)
     """
 
     if not all(col in df.columns for col in ['id', 'Plaka', 'sıra', 'enlem', 'boylam', 'desi']):
         raise ValueError("Missing required columns: id, Plaka, sıra, enlem, boylam, desi")
+
+    # 'sıra' may arrive as text (e.g. from CSV uploads); sorting it as a string
+    # would order "10" before "2" and scramble the route sequence.
+    df = df.copy()
+    df['sıra'] = pd.to_numeric(df['sıra'], errors='coerce')
+
+    coord_index = None
+    unmatched_rows = []
+    if orders_df is not None and not orders_df.empty:
+        # Try tight precision first, fall back to a looser match for rows
+        # that don't hit (rounding/precision drift between exports).
+        coord_index_tight = _build_coord_index(orders_df, decimals=6)
+        coord_index_loose = _build_coord_index(orders_df, decimals=4)
+
+        def match_node_id(lat: float, lon: float):
+            key6 = (round(float(lat), 6), round(float(lon), 6))
+            if key6 in coord_index_tight:
+                return coord_index_tight[key6]
+            key4 = (round(float(lat), 4), round(float(lon), 4))
+            return coord_index_loose.get(key4)
+
+        df['_matched_node_id'] = [
+            match_node_id(row['enlem'], row['boylam']) for _, row in df.iterrows()
+        ]
+        unmatched_rows = df.loc[df['_matched_node_id'].isna(), 'id'].tolist()
+        df = df.loc[df['_matched_node_id'].notna()].copy()
+        df['_matched_node_id'] = df['_matched_node_id'].astype(int)
+        id_column = '_matched_node_id'
+    else:
+        id_column = 'id'
 
     # Group by vehicle plate
     vehicles = df['Plaka'].unique()
@@ -33,17 +81,20 @@ def parse_excel_solution(df: pd.DataFrame) -> Tuple[List[List[int]], Dict[str, A
         'demands': {},  # node_id -> desi
         'products': {},  # node_id -> ürün
         'plates': {},  # node_id -> Plaka
+        'unmatched': unmatched_rows,
     }
 
     for plate in vehicles:
         vehicle_orders = df[df['Plaka'] == plate].sort_values('sıra')
-        route = vehicle_orders['id'].tolist()
+        route = vehicle_orders[id_column].tolist()
         routes.append(route)
         metadata['vehicles'].append(plate)
 
         # Store coordinates and demands
         for _, row in vehicle_orders.iterrows():
-            node_id = row['id']
+            # .iterrows() upcasts a mixed int/float row to float64, so cast
+            # back to int explicitly or these keys won't match an int id.
+            node_id = int(row[id_column])
             metadata['coords'][node_id] = (float(row['enlem']), float(row['boylam']))
             metadata['demands'][node_id] = float(row['desi'])
             metadata['products'][node_id] = row.get('ürün', 'N/A')

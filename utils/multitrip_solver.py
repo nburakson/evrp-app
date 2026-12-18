@@ -143,19 +143,14 @@ def stack_routes_optimal_tabu(
 
     num_routes = len(routes)
 
-    # Initial feasible solution (greedy)
+    # Initial feasible solution (greedy bin-packing)
     best_assignment = []
-    for route_idx in range(num_routes):
-        best_assignment.append([route_idx])
-
-    # Try to fit routes greedily
     for route_idx in range(num_routes):
         placed = False
         for v_idx in range(len(best_assignment)):
-            test_assignment = best_assignment[:]
-            test_assignment[v_idx] = test_assignment[v_idx] + [route_idx]
+            test_vehicle = best_assignment[v_idx] + [route_idx]
 
-            if is_feasible(test_assignment[v_idx], route_metrics,
+            if is_feasible(test_vehicle, route_metrics,
                           battery_capacity, vehicle_capacity, max_shift_duration):
                 best_assignment[v_idx].append(route_idx)
                 placed = True
